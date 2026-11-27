@@ -1,4 +1,6 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { promises as dns } from "node:dns";
+import { isIP } from "node:net";
 import {
   CreateRecipeDto,
   UpdateRecipeDto,
@@ -6,6 +8,11 @@ import {
 } from "../domain";
 
 const prisma = new PrismaClient();
+
+type RecipeImportContext = {
+  createdRecipeIds: Set<number>;
+  createdIngredientIds: Set<number>;
+};
 
 const recipeInclude = {
   ingredients: {
@@ -79,6 +86,8 @@ const recipeInclude = {
 };
 
 export class RecipeService {
+  private readonly validatedImportImageUrls = new Map<string, number>();
+
   private async publishRecipeIngredients(recipeId: number): Promise<void> {
     await prisma.ingredient.updateMany({
       where: {
@@ -1631,7 +1640,124 @@ export class RecipeService {
       }
     }
 
+    // Review groups the same imported ingredient across the complete recipe
+    // package (root recipe + nested recipes). Reuse that single decision for
+    // every occurrence, even though the key was generated from the first one.
+    for (const [candidateKey, candidateResolution] of Object.entries(
+      ingredientResolutions,
+    )) {
+      if (!candidateKey) continue;
+      const normalizedKey = this.normalizeImportResolutionKey(candidateKey);
+      if (normalizedKey.includes(`|${normalizedImportedName}|`)) {
+        return candidateResolution;
+      }
+    }
+
     return undefined;
+  }
+
+  private rankIngredientCandidates(
+    candidates: Array<{ id: number; name: string }>,
+    query: string,
+  ): Array<{ id: number; name: string }> {
+    const normalizedQuery = this.normalizeIngredientSearchText(query);
+    const queryTokens = this.getIngredientSearchTokens(query);
+    const tokenMatches = (left: string, right: string) => {
+      if (left === right) return true;
+      const shortestLength = Math.min(left.length, right.length);
+      if (shortestLength < 5) return false;
+      const comparableLength = Math.min(6, shortestLength - 1);
+      return left.slice(0, comparableLength) === right.slice(0, comparableLength);
+    };
+    const metrics = (name: string) => {
+      const normalizedName = this.normalizeIngredientSearchText(name);
+      const candidateTokens = this.getIngredientSearchTokens(name);
+      const matches = queryTokens.filter((queryToken) =>
+        candidateTokens.some((candidateToken) =>
+          tokenMatches(queryToken, candidateToken),
+        ),
+      ).length;
+
+      return {
+        exact: normalizedName === normalizedQuery ? 1 : 0,
+        matches,
+        coverage: queryTokens.length > 0 ? matches / queryTokens.length : 0,
+        precision:
+          candidateTokens.length > 0 ? matches / candidateTokens.length : 0,
+        startsWithQuery: normalizedName.startsWith(normalizedQuery) ? 1 : 0,
+      };
+    };
+
+    return [...candidates].sort(
+      (a, b) => {
+        const aMetrics = metrics(a.name);
+        const bMetrics = metrics(b.name);
+        return (
+          bMetrics.exact - aMetrics.exact ||
+          bMetrics.matches - aMetrics.matches ||
+          bMetrics.coverage - aMetrics.coverage ||
+          bMetrics.precision - aMetrics.precision ||
+          bMetrics.startsWithQuery - aMetrics.startsWithQuery ||
+          a.name.length - b.name.length ||
+          a.name.localeCompare(b.name, "es", { sensitivity: "base" })
+        );
+      },
+    );
+  }
+
+  private normalizeIngredientSearchText(value: string): string {
+    return value
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, " ")
+      .replace(/\s+/g, " ");
+  }
+
+  private getIngredientSearchTokens(value: string): string[] {
+    const ignoredTokens = new Set([
+      "al",
+      "and",
+      "con",
+      "de",
+      "del",
+      "el",
+      "en",
+      "la",
+      "of",
+      "para",
+      "sin",
+      "the",
+      "with",
+      "y",
+    ]);
+    const tokens = this.normalizeIngredientSearchText(value)
+      .split(" ")
+      .filter((token) => token.length >= 2 && !ignoredTokens.has(token));
+    return [...new Set(tokens)];
+  }
+
+  private recommendIngredientCandidates(
+    visibleIngredients: Array<{ id: number; name: string }>,
+    queryNames: string[],
+    primaryQuery: string,
+  ): Array<{ id: number; name: string }> {
+    const tokens = [
+      ...new Set(
+        queryNames.flatMap((queryName) =>
+          this.getIngredientSearchTokens(queryName),
+        ),
+      ),
+    ];
+    const candidates = visibleIngredients.filter((ingredient) => {
+      const normalizedName = this.normalizeIngredientSearchText(
+        ingredient.name,
+      );
+      return tokens.some((token) => normalizedName.includes(token));
+    });
+
+    return this.rankIngredientCandidates(candidates, primaryQuery).slice(0, 10);
   }
 
   private async ensureIngredientVariantState(
@@ -1643,6 +1769,7 @@ export class RecipeService {
     carbs: number | null | undefined,
     fat: number | null | undefined,
     fiber: number | null | undefined,
+    updateExisting = true,
   ): Promise<number | null> {
     const safeName = this.normalizeIngredientName(variantName) || "Crudo";
     const ingredient = await prisma.ingredient.findUnique({
@@ -1669,7 +1796,7 @@ export class RecipeService {
           fiber: fiber ?? null,
         },
       });
-    } else {
+    } else if (updateExisting) {
       variant = await prisma.ingredientVariant.update({
         where: { id: variant.id },
         data: {
@@ -1697,6 +1824,327 @@ export class RecipeService {
     return variant.id;
   }
 
+  private isPublicImageAddress(address: string): boolean {
+    if (isIP(address) === 4) {
+      const [a, b] = address.split(".").map(Number);
+      return !(
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        a >= 224
+      );
+    }
+    if (isIP(address) === 6) {
+      const normalized = address.toLowerCase();
+      if (normalized.startsWith("::ffff:")) {
+        const mappedIpv4 = normalized.slice("::ffff:".length);
+        if (isIP(mappedIpv4) === 4) {
+          return this.isPublicImageAddress(mappedIpv4);
+        }
+      }
+      return !(
+        normalized === "::" ||
+        normalized === "::1" ||
+        normalized.startsWith("fc") ||
+        normalized.startsWith("fd") ||
+        /^fe[89ab]/.test(normalized) ||
+        normalized.startsWith("fec") ||
+        normalized.startsWith("fed") ||
+        normalized.startsWith("fee") ||
+        normalized.startsWith("fef")
+      );
+    }
+    return false;
+  }
+
+  private async assertPublicImageHost(url: URL): Promise<void> {
+    const hostname = url.hostname.toLowerCase();
+    if (hostname === "localhost" || hostname.endsWith(".localhost")) {
+      throw new Error("La imagen no puede usar una dirección local o privada.");
+    }
+    const addresses = isIP(hostname)
+      ? [{ address: hostname }]
+      : await dns.lookup(hostname, { all: true, verbatim: true });
+    if (
+      addresses.length === 0 ||
+      addresses.some(({ address }) => !this.isPublicImageAddress(address))
+    ) {
+      throw new Error("La imagen no puede usar una dirección local o privada.");
+    }
+  }
+
+  private async assertReachableImageUrl(imageUrl: string): Promise<void> {
+    const cachedAt = this.validatedImportImageUrls.get(imageUrl);
+    if (cachedAt && Date.now() - cachedAt < 10 * 60 * 1000) return;
+
+    let currentUrl = new URL(imageUrl);
+    for (let redirectCount = 0; redirectCount <= 4; redirectCount += 1) {
+      if (currentUrl.protocol !== "https:") {
+        throw new Error("La imageUrl debe mantener HTTPS en todos sus redireccionamientos.");
+      }
+      await this.assertPublicImageHost(currentUrl);
+
+      const response = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(6000),
+        headers: {
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          Range: "bytes=0-1023",
+          "User-Agent": "MealAgenda/1.0 image-validator",
+        },
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        await response.body?.cancel();
+        if (!location) throw new Error("La imageUrl redirige sin destino.");
+        currentUrl = new URL(location, currentUrl);
+        continue;
+      }
+
+      const contentType = response.headers.get("content-type") ?? "";
+      await response.body?.cancel();
+      if (!response.ok || !contentType.toLowerCase().startsWith("image/")) {
+        throw new Error(
+          `La imageUrl no devuelve una imagen válida (${response.status || "sin respuesta"}, ${contentType || "sin Content-Type"}).`,
+        );
+      }
+
+      this.validatedImportImageUrls.set(imageUrl, Date.now());
+      return;
+    }
+
+    throw new Error("La imageUrl tiene demasiados redireccionamientos.");
+  }
+
+  private async findWikimediaIngredientImage(
+    ingredientName: string,
+  ): Promise<string | null> {
+    const normalizedWords = this.normalizeIngredientSearchText(ingredientName)
+      .split(" ")
+      .filter(Boolean);
+    const queries = [
+      ingredientName,
+      normalizedWords.slice(0, 3).join(" "),
+      normalizedWords.slice(0, 2).join(" "),
+    ].filter((query, index, all) => query && all.indexOf(query) === index);
+
+    for (const query of queries) {
+      try {
+        const apiUrl = new URL("https://commons.wikimedia.org/w/api.php");
+        apiUrl.search = new URLSearchParams({
+          action: "query",
+          format: "json",
+          generator: "search",
+          gsrnamespace: "6",
+          gsrlimit: "5",
+          gsrsearch: query,
+          prop: "imageinfo",
+          iiprop: "url",
+          iiurlwidth: "800",
+          origin: "*",
+        }).toString();
+        await this.assertPublicImageHost(apiUrl);
+        const response = await fetch(apiUrl, {
+          signal: AbortSignal.timeout(6000),
+          headers: {
+            Accept: "application/json",
+            "User-Agent": "MealAgenda/1.0 image-search",
+          },
+        });
+        if (!response.ok) continue;
+        const payload = (await response.json()) as any;
+        const pages = Object.values(payload?.query?.pages ?? {}) as any[];
+        for (const page of pages) {
+          const candidate =
+            page?.imageinfo?.[0]?.thumburl ?? page?.imageinfo?.[0]?.url;
+          if (typeof candidate === "string" && candidate.startsWith("https://")) {
+            return candidate;
+          }
+        }
+      } catch {
+        // Try a shorter, more reusable ingredient name before failing import.
+      }
+    }
+    return null;
+  }
+
+  private getStableIngredientImageFallback(
+    ingredientName: string,
+  ): string | null {
+    const normalizedName = this.normalizeIngredientSearchText(ingredientName);
+    const mappings: Array<{ tokens: string[]; url: string }> = [
+      {
+        tokens: ["sal"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/78/Salt_shaker_on_white_background.jpg/500px-Salt_shaker_on_white_background.jpg",
+      },
+      {
+        tokens: ["tomate"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/88/Bright_red_tomato_and_cross_section02.jpg/500px-Bright_red_tomato_and_cross_section02.jpg",
+      },
+      {
+        tokens: ["cebolla"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/34/Two_colors_of_onions.jpg/500px-Two_colors_of_onions.jpg",
+      },
+      {
+        tokens: ["ajo"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/6/60/Garlic.jpg/500px-Garlic.jpg",
+      },
+      {
+        tokens: ["huevo"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3f/Huevo_frito.jpg/500px-Huevo_frito.jpg",
+      },
+      {
+        tokens: ["arroz"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ae/Basmati_Rice_Kolkata_2011-02-11_1054.JPG/500px-Basmati_Rice_Kolkata_2011-02-11_1054.JPG",
+      },
+      {
+        tokens: ["queso", "mozzarella", "parmesano"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/82/Parmigiano_Reggiano_mezzano.jpg/500px-Parmigiano_Reggiano_mezzano.jpg",
+      },
+      {
+        tokens: ["aceite"],
+        url: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/08/Sunflower_oil_and_sunflower.jpg/500px-Sunflower_oil_and_sunflower.jpg",
+      },
+    ];
+    return (
+      mappings.find(({ tokens }) =>
+        tokens.some((token) =>
+          normalizedName.split(" ").includes(token),
+        ),
+      )?.url ?? null
+    );
+  }
+
+  private async resolveNewIngredientImageUrl(
+    ingredientName: string,
+    imageUrl: string | null | undefined,
+  ): Promise<string> {
+    let publicCandidate: URL | null = null;
+    if (imageUrl) {
+      try {
+        publicCandidate = new URL(imageUrl);
+      } catch {
+        publicCandidate = null;
+      }
+      if (publicCandidate && publicCandidate.protocol !== "https:") {
+        throw new Error(
+          `No se puede crear "${ingredientName}": la imageUrl debe usar HTTPS.`,
+        );
+      }
+      if (publicCandidate) {
+        // Reject private targets instead of silently replacing a potentially
+        // malicious URL with a public fallback.
+        await this.assertPublicImageHost(publicCandidate);
+        try {
+          await this.assertReachableImageUrl(publicCandidate.toString());
+          return publicCandidate.toString();
+        } catch {
+          // A hallucinated or stale public URL can be repaired automatically.
+        }
+      }
+    }
+
+    const stableFallback = this.getStableIngredientImageFallback(ingredientName);
+    const searchedFallback = stableFallback
+      ? null
+      : await this.findWikimediaIngredientImage(ingredientName);
+    const genericFallback =
+      "https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&w=900&q=80";
+    for (const fallbackUrl of [
+      stableFallback,
+      searchedFallback,
+      genericFallback,
+    ]) {
+      if (!fallbackUrl) continue;
+      try {
+        await this.assertReachableImageUrl(fallbackUrl);
+        return fallbackUrl;
+      } catch {
+        // Keep trying deterministic fallbacks before rejecting the package.
+      }
+    }
+
+    throw new Error(
+      `No se puede crear "${ingredientName}": la imagen indicada no funciona y no se encontró una alternativa válida.`,
+    );
+  }
+
+  private async assertCompleteNewIngredientImport(
+    name: string,
+    ingredientInput: any,
+    imageUrl: string | null | undefined,
+    variants: any[],
+  ): Promise<string> {
+    if (variants.length === 0) {
+      throw new Error(
+        `No se puede crear "${name}": falta al menos una variante nutricional completa.`,
+      );
+    }
+    const nutritionFields = [
+      "calories",
+      "protein",
+      "carbs",
+      "fat",
+      "fiber",
+    ] as const;
+    for (const variant of variants) {
+      const variantName = this.normalizeIngredientName(variant?.name);
+      const hasCompleteNutrition = nutritionFields.every((field) => {
+        const value = variant?.[field];
+        return typeof value === "number" && Number.isFinite(value) && value >= 0;
+      });
+      if (
+        !variantName ||
+        typeof variant?.weightFactor !== "number" ||
+        !Number.isFinite(variant.weightFactor) ||
+        variant.weightFactor <= 0 ||
+        !hasCompleteNutrition
+      ) {
+        throw new Error(
+          `No se puede crear "${name}": cada variante debe incluir nombre, weightFactor y calories, protein, carbs, fat y fiber numéricos.`,
+        );
+      }
+    }
+    if (!variants.some((variant) => variant?.isDefault === true)) {
+      throw new Error(
+        `No se puede crear "${name}": una variante debe llevar isDefault: true.`,
+      );
+    }
+
+    const recipeUnit = String(ingredientInput?.unit ?? "")
+      .trim()
+      .toLowerCase();
+    if (recipeUnit && recipeUnit !== "g" && recipeUnit !== "ml") {
+      const conversions = Array.isArray(ingredientInput?.conversions)
+        ? ingredientInput.conversions
+        : Array.isArray(ingredientInput?.ingredient?.conversions)
+          ? ingredientInput.ingredient.conversions
+          : [];
+      const matchingConversion = conversions.find(
+        (conversion: any) =>
+          String(conversion?.unitName ?? "")
+            .trim()
+            .toLowerCase() === recipeUnit &&
+          typeof conversion?.gramsPerUnit === "number" &&
+          Number.isFinite(conversion.gramsPerUnit) &&
+          conversion.gramsPerUnit > 0,
+      );
+      if (!matchingConversion) {
+        throw new Error(
+          `No se puede crear "${name}": la unidad "${recipeUnit}" necesita una conversión gramsPerUnit válida.`,
+        );
+      }
+    }
+
+    return this.resolveNewIngredientImageUrl(name, imageUrl);
+  }
+
   private async ensureIngredientImportData(
     ingredientInput: any,
     userId: number,
@@ -1704,6 +2152,7 @@ export class RecipeService {
       ingredientId?: number | null;
       createNew?: boolean;
       preferredName?: string;
+      createdIngredientIds?: Set<number>;
     } = {},
   ): Promise<{
     ingredientId: number;
@@ -1722,12 +2171,18 @@ export class RecipeService {
       throw new Error("El ingrediente importado no tiene nombre");
     }
 
-    const ingredientUnit =
-      ingredientInput?.unit ??
+    const requestedBaseUnit = String(
       ingredientInput?.ingredientBaseUnit ??
-      ingredientInput?.ingredient?.unit ??
-      "g";
-    const imageUrl =
+        ingredientInput?.ingredient?.unit ??
+        (ingredientInput?.unit === "ml" ? "ml" : "g"),
+    )
+      .trim()
+      .toLowerCase();
+    // New catalog ingredients use the same base-unit contract as the regular
+    // creation form. A recipe-facing unit such as "ud" or "diente" is not a
+    // nutritional base unit and must be represented through a conversion.
+    const ingredientUnit = requestedBaseUnit === "ml" ? "ml" : "g";
+    let imageUrl =
       ingredientInput?.imageUrl ??
       ingredientInput?.ingredient?.imageUrl ??
       null;
@@ -1745,6 +2200,7 @@ export class RecipeService {
           include: { variants: true, conversions: true },
         })
       : null;
+    let createdIngredient = false;
 
     if (
       ingredient &&
@@ -1806,6 +2262,17 @@ export class RecipeService {
     }
 
     if (!ingredient && options.createNew) {
+      if (requestedBaseUnit !== "g" && requestedBaseUnit !== "ml") {
+        throw new Error(
+          `La unidad base "${requestedBaseUnit}" de "${name}" no es válida. Usa g o ml y declara otras unidades como conversiones.`,
+        );
+      }
+      imageUrl = await this.assertCompleteNewIngredientImport(
+        name,
+        ingredientInput,
+        imageUrl,
+        explicitVariantRows,
+      );
       ingredient = await prisma.ingredient.create({
         data: {
           name,
@@ -1819,6 +2286,8 @@ export class RecipeService {
         },
         include: { variants: true, conversions: true },
       });
+      createdIngredient = true;
+      options.createdIngredientIds?.add(ingredient.id);
     }
 
     if (!ingredient) {
@@ -1837,7 +2306,11 @@ export class RecipeService {
       );
     }
 
+    // Reusing a catalog ingredient must not let imported/AI-generated data
+    // overwrite its existing image. Catalog edits remain an explicit action in
+    // the ingredient form.
     if (
+      createdIngredient &&
       imageUrl &&
       imageUrl.trim() &&
       ingredient.imageUrl !== imageUrl.trim()
@@ -1880,11 +2353,13 @@ export class RecipeService {
         variantInput?.carbs ?? null,
         variantInput?.fat ?? null,
         variantInput?.fiber ?? null,
+        createdIngredient,
       );
       if (
-        variantInput?.isDefault === true ||
-        (index === 0 &&
-          !explicitVariantRows.some((v: any) => v?.isDefault))
+        createdIngredient &&
+        (variantInput?.isDefault === true ||
+          (index === 0 &&
+            !explicitVariantRows.some((v: any) => v?.isDefault)))
       ) {
         await prisma.ingredientVariant.updateMany({
           where: { ingredientId: ingredient.id },
@@ -1908,10 +2383,12 @@ export class RecipeService {
         (c) => c.unitName.toLowerCase() === unitName.toLowerCase(),
       );
       if (existingConversion) {
-        await prisma.unitConversion.update({
-          where: { id: existingConversion.id },
-          data: { gramsPerUnit },
-        });
+        if (createdIngredient) {
+          await prisma.unitConversion.update({
+            where: { id: existingConversion.id },
+            data: { gramsPerUnit },
+          });
+        }
       } else {
         await prisma.unitConversion.create({
           data: {
@@ -1949,6 +2426,7 @@ export class RecipeService {
         ingredientInput?.variant?.carbs ?? ingredientInput?.carbs ?? null,
         ingredientInput?.variant?.fat ?? ingredientInput?.fat ?? null,
         ingredientInput?.variant?.fiber ?? ingredientInput?.fiber ?? null,
+        createdIngredient,
       );
     } else {
       const defaultVariant =
@@ -1969,6 +2447,7 @@ export class RecipeService {
         ingredientInput?.cookedVariant?.carbs ?? null,
         ingredientInput?.cookedVariant?.fat ?? null,
         ingredientInput?.cookedVariant?.fiber ?? null,
+        createdIngredient,
       );
     }
 
@@ -1998,6 +2477,32 @@ export class RecipeService {
               (recipesInput.title || recipesInput.id)
             ? [recipesInput]
             : [];
+  }
+
+  private normalizeRecipeImportDifficulty(value: unknown): string | undefined {
+    if (value == null || String(value).trim() === "") return undefined;
+
+    const normalized = String(value)
+      .trim()
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+    const aliases: Record<string, "easy" | "medium" | "hard"> = {
+      easy: "easy",
+      facil: "easy",
+      medium: "medium",
+      media: "medium",
+      medio: "medium",
+      hard: "hard",
+      dificil: "hard",
+    };
+    const difficulty = aliases[normalized];
+    if (!difficulty) {
+      throw new Error(
+        `La dificultad "${String(value)}" no es válida. Usa easy, medium o hard.`,
+      );
+    }
+    return difficulty;
   }
 
   private collectRecipeIngredientEntries(
@@ -2040,6 +2545,15 @@ export class RecipeService {
       for (const component of Array.isArray(node.components)
         ? node.components
         : []) {
+        if (
+          typeof component?.recipe === "object" &&
+          (component.recipe?.title || component.recipe?.id)
+        ) {
+          visitRecipe(
+            component.recipe,
+            component.recipe.title ?? recipeTitle,
+          );
+        }
         for (const option of Array.isArray(component?.options)
           ? component.options
           : []) {
@@ -2191,6 +2705,10 @@ export class RecipeService {
       candidates: Array<{ id: number; name: string }>;
     }> = [];
     const seenConflictValues = new Set<string>();
+    const visibleIngredients = await prisma.ingredient.findMany({
+      where: { OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] },
+      select: { id: true, name: true },
+    });
 
     for (const recipe of recipes) {
       if (!recipe || !recipe.title) continue;
@@ -2216,7 +2734,7 @@ export class RecipeService {
         );
 
         const key = `${this.normalizeImportResolutionKey(recipeTitle)}|${index}|${this.normalizeImportResolutionKey(importedName)}|${Number.isFinite(importedId) && importedId > 0 ? importedId : "new"}`;
-        const dedupeKey = `${this.normalizeImportResolutionKey(recipeTitle)}|${this.normalizeImportResolutionKey(importedName)}`;
+        const dedupeKey = this.normalizeImportResolutionKey(importedName);
 
         let ingredientById: {
           id: number;
@@ -2260,26 +2778,11 @@ export class RecipeService {
           this.normalizeImportResolutionKey(ingredientById.name) !==
             this.normalizeImportResolutionKey(importedName)
         ) {
-          const candidates = await prisma.ingredient.findMany({
-            where: {
-              AND: [
-                { OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] },
-                {
-                  OR: [
-                    { name: { contains: importedName, mode: "insensitive" } },
-                    {
-                      name: {
-                        contains: this.normalizeIngredientName(ingredientById.name),
-                        mode: "insensitive",
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
-            select: { id: true, name: true },
-            take: 10,
-          });
+          const candidates = this.recommendIngredientCandidates(
+            visibleIngredients,
+            [importedName, ingredientById.name],
+            importedName,
+          );
 
           if (seenConflictValues.has(dedupeKey)) continue;
           seenConflictValues.add(dedupeKey);
@@ -2289,40 +2792,17 @@ export class RecipeService {
             ingredientName: importedName,
             importedId: ingredientById.id,
             importedName: ingredientById.name,
-            candidates: candidates.map((c) => ({ id: c.id, name: c.name })),
+            candidates,
           });
           continue;
         }
 
         if (!ingredientById) {
-          const candidates = await prisma.ingredient.findMany({
-            where: {
-              OR: [
-                {
-                  AND: [
-                    { name: { contains: importedName, mode: "insensitive" } },
-                    { OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] },
-                  ],
-                },
-                {
-                  AND: [
-                    {
-                      name: {
-                        contains: importedName
-                          .split(/\s+/)
-                          .slice(0, 2)
-                          .join(" "),
-                        mode: "insensitive",
-                      },
-                    },
-                    { OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] },
-                  ],
-                },
-              ],
-            },
-            select: { id: true, name: true },
-            take: 10,
-          });
+          const candidates = this.recommendIngredientCandidates(
+            visibleIngredients,
+            [importedName],
+            importedName,
+          );
 
           const matchingPrivateIngredient = await prisma.ingredient.findFirst({
             where: {
@@ -2348,7 +2828,7 @@ export class RecipeService {
               ingredientName: importedName,
               importedId: matchingPrivateIngredient?.id ?? null,
               importedName: matchingPrivateIngredient?.name ?? importedName,
-              candidates: candidates.map((c) => ({ id: c.id, name: c.name })),
+              candidates,
             });
           }
         }
@@ -2365,18 +2845,36 @@ export class RecipeService {
       string,
       { ingredientId?: number | null; name?: string; createNew?: boolean }
     > = {},
+    importStack: Set<string> = new Set(),
+    importContext?: RecipeImportContext,
   ): Promise<{
     importedCount: number;
     skipped: { title: string; id: number }[];
   }> {
     const recipes = this.normalizeRecipeImportPayload(recipesInput);
+    const isRootImport = !importContext;
+    const context: RecipeImportContext = importContext ?? {
+      createdRecipeIds: new Set<number>(),
+      createdIngredientIds: new Set<number>(),
+    };
 
     let importedCount = 0;
     const skipped: { title: string; id: number }[] = [];
 
-    for (const recipe of recipes) {
+    try {
+      for (const recipe of recipes) {
       if (!recipe || !recipe.title) continue;
       const title = String(recipe.title).trim();
+      const normalizedTitle = this.normalizeImportResolutionKey(title);
+      if (importStack.has(normalizedTitle)) {
+        throw new Error(
+          `Se ha detectado una referencia circular en la receta anidada "${title}".`,
+        );
+      }
+      const nestedImportStack = new Set(importStack).add(normalizedTitle);
+      const difficulty = this.normalizeRecipeImportDifficulty(
+        recipe.difficulty,
+      );
       const existing = await prisma.recipe.findFirst({
         where: { title: { equals: title, mode: "insensitive" }, userId },
         select: { id: true },
@@ -2455,6 +2953,7 @@ export class RecipeService {
             ingredientId: resolution?.ingredientId ?? null,
             createNew: Boolean(resolution?.createNew),
             preferredName: resolution?.name ?? importedIngredientName,
+            createdIngredientIds: context.createdIngredientIds,
           },
         );
         const dtoIngredient = {
@@ -2504,16 +3003,56 @@ export class RecipeService {
       let componentIngredientIndex = Array.isArray(recipe.ingredients)
         ? recipe.ingredients.length
         : 0;
-      const dtoComponents = (recipe.components || []).map((c: any) => ({
-        name: c.name,
-        sortOrder: c.sortOrder ?? 0,
-        isOptional: Boolean(c.isOptional),
-        defaultEnabled: Boolean(c.defaultEnabled),
-        options: (c.options || []).map(async (o: any) => {
+      const dtoComponents: any[] = [];
+      for (const c of recipe.components || []) {
+        const componentOptions = Array.isArray(c.options)
+          ? c.options
+          : c.recipe
+            ? [
+                {
+                  name: c.name,
+                  isDefault: true,
+                  recipe: c.recipe,
+                  recipeServings:
+                    c.recipeServings ?? c.recipe?.servings ?? undefined,
+                },
+              ]
+            : [];
+
+        const options: any[] = [];
+        for (const o of componentOptions) {
+          let nestedRecipeId = o.recipeId ?? undefined;
+          if (o?.recipe && typeof o.recipe === "object") {
+            const nestedResult = await this.importFromJson(
+              [o.recipe],
+              userId,
+              ingredientResolutions,
+              nestedImportStack,
+              context,
+            );
+            importedCount += nestedResult.importedCount;
+            skipped.push(...nestedResult.skipped);
+
+            const nestedRecipe = await prisma.recipe.findFirst({
+              where: {
+                userId,
+                title: {
+                  equals: String(o.recipe.title).trim(),
+                  mode: "insensitive",
+                },
+              },
+              select: { id: true, servings: true },
+            });
+            if (!nestedRecipe) {
+              throw new Error(
+                `No se pudo crear ni localizar la receta anidada "${String(o.recipe.title)}".`,
+              );
+            }
+            nestedRecipeId = nestedRecipe.id;
+          }
+
           const ingredientName =
-            o?.ingredientName ??
-            o?.ingredient?.name ??
-            undefined;
+            o?.ingredientName ?? o?.ingredient?.name ?? undefined;
           const ingredientIndex = ingredientName
             ? componentIngredientIndex++
             : -1;
@@ -2523,8 +3062,9 @@ export class RecipeService {
                 title,
                 ingredientIndex,
                 ingredientName,
-                Number(o?.id ?? o?.ingredientId ?? o?.ingredient?.id ?? 0) ||
-                  null,
+                Number(
+                  o?.id ?? o?.ingredientId ?? o?.ingredient?.id ?? 0,
+                ) || null,
               )
             : undefined;
           const resolved = ingredientName
@@ -2545,24 +3085,34 @@ export class RecipeService {
                   ingredientId: resolution?.ingredientId ?? null,
                   createNew: Boolean(resolution?.createNew),
                   preferredName: resolution?.name ?? ingredientName,
+                  createdIngredientIds: context.createdIngredientIds,
                 },
               )
             : null;
 
-          return {
+          options.push({
             name: o.name,
             isDefault: Boolean(o.isDefault),
-            recipeId: o.recipeId ?? undefined,
+            recipeId: nestedRecipeId,
             ingredientName: resolution?.name ?? ingredientName,
             quantity: o.quantity ?? undefined,
             unit: o.unit ?? undefined,
-            recipeServings: o.recipeServings ?? undefined,
+            recipeServings:
+              o.recipeServings ?? o.recipe?.servings ?? undefined,
             ingredientId: resolved?.ingredientId ?? undefined,
             variantId: resolved?.variantId ?? undefined,
             cookedVariantId: resolved?.cookedVariantId ?? undefined,
-          };
-        }),
-      }));
+          });
+        }
+
+        dtoComponents.push({
+          name: c.name,
+          sortOrder: c.sortOrder ?? 0,
+          isOptional: Boolean(c.isOptional),
+          defaultEnabled: c.defaultEnabled !== false,
+          options,
+        });
+      }
 
       const dto: CreateRecipeDto = {
         title,
@@ -2570,17 +3120,12 @@ export class RecipeService {
         instructions: recipe.instructions || undefined,
         servings: recipe.servings ?? 4,
         cookTimeMinutes: recipe.cookTimeMinutes ?? undefined,
-        difficulty: recipe.difficulty || undefined,
+        difficulty,
         isPublic: Boolean(recipe.isPublic),
         defaultLocation: recipe.defaultLocation || undefined,
         imageUrl: recipe.imageUrl || undefined,
         ingredients: dtoIngredients,
-        components: await Promise.all(
-          dtoComponents.map(async (c: any) => ({
-            ...c,
-            options: await Promise.all(c.options),
-          })),
-        ),
+        components: dtoComponents,
         ...(recipe.customCalories != null
           ? { customCalories: Number(recipe.customCalories) }
           : {}),
@@ -2599,7 +3144,8 @@ export class RecipeService {
       } as any;
 
       try {
-        await this.create(dto, userId);
+        const createdRecipe = await this.create(dto, userId);
+        context.createdRecipeIds.add(createdRecipe.id);
         importedCount += 1;
       } catch (error) {
         // create() builds the recipe and its relations in several steps. If a
@@ -2616,9 +3162,39 @@ export class RecipeService {
         }
         throw error;
       }
-    }
+      }
 
-    return { importedCount, skipped };
+      return { importedCount, skipped };
+    } catch (error) {
+      if (isRootImport) {
+        await this.rollbackFailedRecipeImport(context, userId);
+      }
+      throw error;
+    }
+  }
+
+  private async rollbackFailedRecipeImport(
+    context: RecipeImportContext,
+    userId: number,
+  ): Promise<void> {
+    const recipeIds = [...context.createdRecipeIds];
+    const ingredientIds = [...context.createdIngredientIds];
+
+    if (recipeIds.length > 0) {
+      await prisma.recipe.deleteMany({
+        where: { id: { in: recipeIds }, userId },
+      });
+    }
+    if (ingredientIds.length > 0) {
+      await prisma.ingredient.deleteMany({
+        where: {
+          id: { in: ingredientIds },
+          createdByUserId: userId,
+          recipes: { none: {} },
+          componentOptions: { none: {} },
+        },
+      });
+    }
   }
 }
 

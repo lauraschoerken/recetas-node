@@ -533,10 +533,20 @@ export class RecipeController {
     if (!recipes || recipes.length === 0) {
       throw { httpCode: 400, message: "recipes es requerido" };
     }
-    return recipeService.importFromJson(
-      recipes,
-      req.userId!,
-      body.ingredientResolutions ?? {},
-    );
+    try {
+      return await recipeService.importFromJson(
+        recipes,
+        req.userId!,
+        body.ingredientResolutions ?? {},
+      );
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "";
+      const message = /prisma\.|unique constraint|invalid `prisma/i.test(
+        rawMessage,
+      )
+        ? "No se pudo importar el JSON por un conflicto de datos. Revisa los ingredientes seleccionados."
+        : rawMessage || "No se pudo importar el JSON.";
+      throw { httpCode: 400, message };
+    }
   }
 }

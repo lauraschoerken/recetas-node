@@ -86,6 +86,27 @@ describe("Recipe Controller", () => {
     });
   });
 
+  describe("POST /api/recipes/import/json", () => {
+    it("returns the actionable import error instead of a generic 500 message", async () => {
+      const res = await request(app)
+        .post("/api/recipes/import/json")
+        .set("Authorization", `Bearer ${testUser.token}`)
+        .send({
+          recipes: [
+            {
+              title: `Importación inválida ${Date.now()}`,
+              difficulty: "imposible",
+              ingredients: [],
+            },
+          ],
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/easy, medium o hard/i);
+      expect(res.body.error).not.toMatch(/Inténtalo de nuevo/i);
+    });
+  });
+
   describe("GET /api/recipes/:id", () => {
     let recipeId: number;
 

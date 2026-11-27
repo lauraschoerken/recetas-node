@@ -459,20 +459,41 @@ export class IngredientService {
   }
 
   async search(query: string, userId?: number): Promise<Ingredient[]> {
-    const pattern = `%${query}%`;
+    const trimmedQuery = query.trim();
+    if (!trimmedQuery) return [];
+    const pattern = `%${trimmedQuery}%`;
+    const prefixPattern = `${trimmedQuery}%`;
+    const wordPattern = `% ${trimmedQuery}%`;
     // Búsqueda insensible a tildes usando unaccent (extensión PostgreSQL)
     const rows = await prisma.$queryRaw<{ id: number }[]>(
       Prisma.sql`SELECT id FROM "Ingredient"
-        WHERE unaccent(lower(name)) LIKE unaccent(lower(${pattern}))`,
+        WHERE unaccent(lower(name)) LIKE unaccent(lower(${pattern}))
+        ORDER BY
+          CASE
+            WHEN unaccent(lower(name)) = unaccent(lower(${trimmedQuery})) THEN 0
+            WHEN unaccent(lower(name)) LIKE unaccent(lower(${prefixPattern})) THEN 1
+            WHEN unaccent(lower(name)) LIKE unaccent(lower(${wordPattern})) THEN 2
+            ELSE 3
+          END,
+          length(name),
+          name ASC`,
     );
     const ids = rows.map((r) => r.id);
     if (ids.length === 0) return [];
-    const results = await prisma.ingredient.findMany({
+    const visibleResults = await prisma.ingredient.findMany({
       where: { AND: [{ id: { in: ids } }, this.visibilityFilter(userId)] },
-      orderBy: { name: "asc" },
-      take: 10,
       include: ingredientInclude,
     });
+    const resultById = new Map(
+      visibleResults.map((ingredient) => [ingredient.id, ingredient]),
+    );
+    const results = ids
+      .map((id) => resultById.get(id))
+      .filter(
+        (ingredient): ingredient is (typeof visibleResults)[number] =>
+          Boolean(ingredient),
+      )
+      .slice(0, 10);
     if (userId && results.length > 0) {
       return this.applyUserOverrides(
         results as unknown as Ingredient[],
