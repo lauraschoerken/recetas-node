@@ -12,6 +12,18 @@ const storeInclude = (requestingUserId: number) => ({
 });
 
 export class UserStoreService {
+  /** Tiendas propias o de alguien del mismo hogar. */
+  private reachableBy(userId: number, householdId?: number) {
+    return {
+      OR: [
+        { userId },
+        ...(householdId
+          ? [{ user: { householdMembers: { some: { householdId } } } }]
+          : []),
+      ],
+    };
+  }
+
   async getAll(userId: number, householdId?: number) {
     if (householdId) {
       const members = await prisma.householdMember.findMany({
@@ -49,8 +61,19 @@ export class UserStoreService {
       householdId?: number;
     },
   ) {
+    // El hogar es siempre el propio, no el que venga en la petición
+    const membership = data.isShared
+      ? await prisma.householdMember.findFirst({ where: { userId } })
+      : null;
     return prisma.userStore.create({
-      data: { ...data, userId },
+      data: {
+        name: data.name,
+        url: data.url,
+        logoUrl: data.logoUrl,
+        isShared: data.isShared,
+        householdId: membership?.householdId ?? null,
+        userId,
+      },
       include: storeInclude(userId),
     });
   }
@@ -79,7 +102,14 @@ export class UserStoreService {
     if (!store) return null;
 
     const isOwner = store.userId === userId;
-    const updateData = isOwner ? data : { isShared: data.isShared };
+    const updateData: typeof data = isOwner
+      ? {
+          name: data.name,
+          url: data.url,
+          logoUrl: data.logoUrl,
+          isShared: data.isShared,
+        }
+      : { isShared: data.isShared };
 
     const householdUpdate: { householdId?: number | null } = {};
     if (updateData.isShared === true && householdId)
@@ -105,8 +135,12 @@ export class UserStoreService {
   /** Verifica si otros usuarios (que no sean el dueño real de la tienda) tienen ingredientes en esta tienda */
   async getOtherUsersIngredientCount(
     storeId: number,
+    userId: number,
+    householdId?: number,
   ): Promise<{ count: number; userNames: string[] }> {
-    const store = await prisma.userStore.findFirst({ where: { id: storeId } });
+    const store = await prisma.userStore.findFirst({
+      where: { id: storeId, ...this.reachableBy(userId, householdId) },
+    });
     if (!store) return { count: 0, userNames: [] };
     const items = await prisma.userStoreIngredient.findMany({
       where: { storeId, userId: { not: store.userId } },
@@ -212,9 +246,12 @@ export class UserStoreService {
       where: { id: sourceStoreId, userId: requestingUserId },
     });
     const target = await prisma.userStore.findFirst({
-      where: { id: targetStoreId },
+      where: {
+        id: targetStoreId,
+        ...this.reachableBy(requestingUserId, householdId),
+      },
     });
-    if (!source || !target) return null;
+    if (!source || !target || source.id === target.id) return null;
 
     // Mover los ingredientes del target al source (sin duplicar)
     const targetItems = await prisma.userStoreIngredient.findMany({
@@ -293,7 +330,14 @@ export class UserStoreService {
           userId,
         },
       },
-      create: { storeId, userId, ...data },
+      create: {
+        storeId,
+        userId,
+        ingredientId: data.ingredientId,
+        purchaseUrl: data.purchaseUrl,
+        preferredUnit: data.preferredUnit,
+        sortOrder: data.sortOrder,
+      },
       update: {
         purchaseUrl: data.purchaseUrl,
         preferredUnit: data.preferredUnit,

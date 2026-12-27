@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { findOrCreateIngredient } from "../utils/findOrCreateIngredient";
 import {
   Ingredient,
   CreateIngredientDto,
@@ -812,78 +813,91 @@ export class IngredientService {
     return { importedCount, skipped };
   }
 
-  async createBulk(ingredients: CreateIngredientDto[]): Promise<Ingredient[]> {
+  /**
+   * Comprueba que quien pide el cambio puede tocar el ingrediente. El catálogo
+   * público se completa entre todos, pero solo un admin borra de él.
+   */
+  async assertCanChange(
+    ingredientId: number,
+    userId: number,
+    userRole?: string,
+    deleting = false,
+  ): Promise<void> {
+    const ingredient = await prisma.ingredient.findUnique({
+      where: { id: ingredientId },
+      select: { status: true, createdByUserId: true },
+    });
+    if (!ingredient) {
+      throw { httpCode: 404, message: "Ingrediente no encontrado" };
+    }
+    if (userRole === "ADMIN") return;
+    if (ingredient.status === "GLOBAL") {
+      if (!deleting) return;
+      throw {
+        httpCode: 403,
+        message: "Solo un administrador puede borrar datos de un ingrediente público",
+      };
+    }
+    if (ingredient.createdByUserId !== userId) {
+      throw {
+        httpCode: 403,
+        message: "Este ingrediente es privado de otra persona",
+      };
+    }
+  }
+
+  async getVariantIngredientId(variantId: number): Promise<number | null> {
+    const variant = await prisma.ingredientVariant.findUnique({
+      where: { id: variantId },
+      select: { ingredientId: true },
+    });
+    return variant?.ingredientId ?? null;
+  }
+
+  async getConversionIngredientId(
+    conversionId: number,
+  ): Promise<number | null> {
+    const conversion = await prisma.unitConversion.findUnique({
+      where: { id: conversionId },
+      select: { ingredientId: true },
+    });
+    return conversion?.ingredientId ?? null;
+  }
+
+  /** Crea los que faltan. Los que ya existen se devuelven sin cambiarlos. */
+  async createBulk(
+    ingredients: CreateIngredientDto[],
+    userId: number,
+    userRole?: string,
+  ): Promise<Ingredient[]> {
     const results: Ingredient[] = [];
 
     for (const data of ingredients) {
-      const trimmed = data.name.trim();
-      if (!trimmed) continue;
-      const normalizedName =
-        trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
-
       const unit = data.unit === "ml" ? "ml" : "g";
-
-      const existing = await prisma.ingredient.findFirst({
-        where: {
-          name: { equals: normalizedName, mode: "insensitive" },
-          status: "GLOBAL",
-        },
-        include: ingredientInclude,
+      const { id } = await findOrCreateIngredient(
+        data.name,
+        unit,
+        userId,
+        userRole,
+      );
+      const conversions = await prisma.unitConversion.count({
+        where: { ingredientId: id },
       });
-
-      let ingredient: Ingredient;
-
-      if (existing) {
-        ingredient = await prisma.ingredient.update({
-          where: { id: existing.id },
-          data: { unit },
-          include: ingredientInclude,
-        });
-      } else {
-        ingredient = await prisma.ingredient.create({
+      if (conversions === 0) {
+        await prisma.unitConversion.create({
           data: {
-            name: normalizedName,
-            unit: unit,
-          },
-          include: ingredientInclude,
-        });
-
-        // Crear variante por defecto "Crudo"
-        await prisma.ingredientVariant.create({
-          data: {
-            name: "Crudo",
-            isDefault: true,
-            ingredientId: ingredient.id,
+            ingredientId: id,
+            unitName: unit === "g" ? "kg" : "l",
+            gramsPerUnit: 1000,
           },
         });
-
-        const defaultConversion =
-          unit === "g"
-            ? { unitName: "kg", gramsPerUnit: 1000 }
-            : { unitName: "l", gramsPerUnit: 1000 };
-
-        await prisma.unitConversion.upsert({
-          where: {
-            ingredientId_unitName: {
-              ingredientId: ingredient.id,
-              unitName: defaultConversion.unitName,
-            },
-          },
-          update: { gramsPerUnit: defaultConversion.gramsPerUnit },
-          create: {
-            ingredientId: ingredient.id,
-            unitName: defaultConversion.unitName,
-            gramsPerUnit: defaultConversion.gramsPerUnit,
-          },
-        });
-
-        ingredient = (await prisma.ingredient.findUnique({
-          where: { id: ingredient.id },
-          include: ingredientInclude,
-        })) as Ingredient;
       }
-
-      results.push(ingredient);
+      results.push(
+        (await prisma.ingredient.findUnique({
+          where: { id },
+          include: ingredientInclude,
+        })) as Ingredient,
+      );
     }
 
     return results;
@@ -949,6 +963,8 @@ export class IngredientService {
       }
       return full as unknown as Ingredient;
     }
+
+    if (userId) await this.assertCanChange(id, userId, userRole);
 
     // Admin editando un ingrediente PENDING → preservar valores originales del
     // creador como UserOverride para que no los pierda al convertirse en GLOBAL

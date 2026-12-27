@@ -36,7 +36,13 @@ describe("Alert Controller", () => {
     const res = await request(app)
       .post("/api/recipes")
       .set("Authorization", `Bearer ${testUser.token}`)
-      .send({ title: "Receta para alertas", servings: 4, ingredients: [] });
+      .send({
+        title: "Receta para alertas",
+        servings: 4,
+        ingredients: [
+          { ingredientId, name: "alertas", quantity: 100, unit: "g" },
+        ],
+      });
     recipeId = res.body.id;
   });
 

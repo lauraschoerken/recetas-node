@@ -13,6 +13,7 @@ import { Response } from "express";
 import { pdfService } from "../services";
 import { authMiddleware, AuthRequest } from "../middlewares";
 import { PrismaClient } from "@prisma/client";
+import { findOrCreateIngredient } from "../utils/findOrCreateIngredient";
 
 const prisma = new PrismaClient();
 
@@ -308,15 +309,21 @@ export class PdfController {
     try {
       const parsed = pdfService.parseImportedPdfHtml(body.html);
 
-      const ingredientConnects = [];
+      const ingredientConnects: {
+        quantity: number;
+        unit: string;
+        ingredientId: number;
+      }[] = [];
       for (const ing of parsed.ingredients) {
-        let ingredient = await prisma.ingredient.findFirst({
-          where: { name: ing.name, status: "GLOBAL" },
-        });
-        if (!ingredient) {
-          ingredient = await prisma.ingredient.create({
-            data: { name: ing.name, unit: ing.unit || "g" },
-          });
+        const ingredient = await findOrCreateIngredient(
+          ing.name,
+          ing.unit,
+          req.userId!,
+          req.userRole,
+        );
+        // Un ingrediente repetido no se puede guardar dos veces
+        if (ingredientConnects.some((x) => x.ingredientId === ingredient.id)) {
+          continue;
         }
         ingredientConnects.push({
           quantity: ing.quantity,
@@ -410,17 +417,12 @@ export class PdfController {
         for (const ing of r.ingredients || []) {
           const name = (ing.name || "").trim();
           if (!name) continue;
-          let dbIng = await prisma.ingredient.findFirst({
-            where: {
-              name,
-              OR: [{ status: "GLOBAL" }, { createdByUserId: req.userId! }],
-            },
-          });
-          if (!dbIng) {
-            dbIng = await prisma.ingredient.create({
-              data: { name, unit: ing.unit || "g" },
-            });
-          }
+          const dbIng = await findOrCreateIngredient(
+            name,
+            ing.unit,
+            req.userId!,
+            req.userRole,
+          );
           ingredientRows.push({
             ingredientId: dbIng.id,
             quantity: Number(ing.quantity) || 0,

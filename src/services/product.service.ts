@@ -241,6 +241,12 @@ export class ProductService {
     }
 
     if (data.householdId) {
+      const member = await prisma.householdMember.findFirst({
+        where: { userId, householdId: data.householdId },
+      });
+      if (!member) {
+        throw { httpCode: 403, message: "No perteneces a ese hogar" };
+      }
       const threshold = await prisma.productMinThreshold.upsert({
         where: {
           productId_householdId: { productId, householdId: data.householdId },
@@ -290,9 +296,7 @@ export class ProductService {
     userId: number,
     data: { name?: string; imageUrl?: string | null },
   ) {
-    const product = await prisma.product.findFirst({
-      where: { id: productId },
-    });
+    const product = await this.getById(productId, userId);
     if (!product) throw { httpCode: 404, message: "Producto no encontrado" };
     return prisma.productUserOverride.upsert({
       where: { userId_productId: { userId, productId } },
@@ -360,6 +364,9 @@ export class ProductService {
       proposedValue: string;
     },
   ) {
+    if (!["name", "imageUrl"].includes(data.fieldName)) {
+      throw { httpCode: 400, message: "Ese campo no se puede proponer" };
+    }
     const product = await prisma.product.findFirst({
       where: { id: productId, status: "GLOBAL" },
     });

@@ -1,12 +1,10 @@
 import { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
-import { PrismaClient } from "@prisma/client";
-
-const prisma = new PrismaClient();
+import { sessionService } from "../services/session.service";
 
 export interface AuthRequest extends Request {
   userId?: number;
   userRole?: string;
+  sessionId?: string;
 }
 
 export const authMiddleware = async (
@@ -28,28 +26,22 @@ export const authMiddleware = async (
     return;
   }
 
-  const token = parts[1];
-
+  let session: Awaited<ReturnType<typeof sessionService.verify>>;
   try {
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || "default-secret",
-    ) as { userId: number; role?: string };
-
-    const user = await prisma.user.findUnique({
-      where: { id: decoded.userId },
-      select: { id: true, role: true },
-    });
-
-    if (!user) {
-      res.status(401).json({ error: "Usuario no encontrado" });
-      return;
-    }
-
-    req.userId = user.id;
-    req.userRole = user.role || "USER";
-    next();
-  } catch {
-    res.status(401).json({ error: "Token inválido" });
+    session = await sessionService.verify(parts[1]);
+  } catch (error) {
+    // Un fallo de la base de datos no debe cerrar la sesión en el navegador.
+    next(error);
+    return;
   }
+
+  if (!session) {
+    res.status(401).json({ error: "Sesión cerrada o caducada" });
+    return;
+  }
+
+  req.userId = session.userId;
+  req.userRole = session.role;
+  req.sessionId = session.sessionId;
+  next();
 };

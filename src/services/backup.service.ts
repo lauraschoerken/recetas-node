@@ -1,7 +1,15 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { householdService } from "./household.service";
 
 const prisma = new PrismaClient();
+
+const IMPORT_TRANSACTION = { maxWait: 10_000, timeout: 5 * 60_000 };
+
+/** Ingrediente con ese nombre que la persona puede usar: público o suyo. */
+const ingredientForUser = (name: string, userId: number) => ({
+  name,
+  OR: [{ status: "GLOBAL" }, { createdByUserId: userId }],
+});
 
 export const backupService = {
   async exportAll(userId: number) {
@@ -377,10 +385,25 @@ export const backupService = {
     return result;
   },
 
+  /** Restaura una copia personal: o entra completa o no cambia nada. */
   async importData(
     jsonData: any,
     userId: number,
     mode: "overwrite" | "keep" | "review",
+    userRole?: string,
+  ) {
+    return prisma.$transaction(
+      (tx) => this.importDataIn(tx, jsonData, userId, mode, userRole),
+      IMPORT_TRANSACTION,
+    );
+  },
+
+  async importDataIn(
+    prisma: Prisma.TransactionClient,
+    jsonData: any,
+    userId: number,
+    mode: "overwrite" | "keep" | "review",
+    userRole?: string,
   ) {
     const data = jsonData.data || jsonData;
     const results: Record<
@@ -396,11 +419,20 @@ export const backupService = {
         skipped = 0,
         updated = 0;
       for (const ing of data.ingredients) {
-        const existing = await prisma.ingredient.findFirst({
-          where: { name: ing.name, status: "GLOBAL" },
-        });
+        const existing =
+          (await prisma.ingredient.findFirst({
+            where: { name: ing.name, createdByUserId: userId },
+          })) ??
+          (await prisma.ingredient.findFirst({
+            where: { name: ing.name, status: "GLOBAL" },
+          }));
         if (existing) {
-          if (mode === "overwrite") {
+          // El catálogo público no se sobrescribe desde una copia personal
+          const canOverwrite =
+            userRole === "ADMIN" ||
+            (existing.createdByUserId === userId &&
+              existing.status !== "GLOBAL");
+          if (mode === "overwrite" && canOverwrite) {
             await prisma.ingredient.update({
               where: { id: existing.id },
               data: {
@@ -444,6 +476,8 @@ export const backupService = {
               preferredUnit: ing.preferredUnit,
               defaultLocation: ing.defaultLocation,
               imageUrl: ing.imageUrl,
+              status: "PRIVATE",
+              createdByUserId: userId,
               variants: ing.variants ? { create: ing.variants } : undefined,
               conversions: ing.conversions
                 ? { create: ing.conversions }
@@ -571,11 +605,17 @@ export const backupService = {
         const ingredientConnects = [];
         for (const ri of rec.ingredients || []) {
           let ing = await prisma.ingredient.findFirst({
-            where: { name: ri.ingredientName, status: "GLOBAL" },
+            where: ingredientForUser(ri.ingredientName, userId),
+            orderBy: { status: "asc" },
           });
           if (!ing) {
             ing = await prisma.ingredient.create({
-              data: { name: ri.ingredientName, unit: ri.unit || "g" },
+              data: {
+                name: ri.ingredientName,
+                unit: ri.unit === "ml" ? "ml" : "g",
+                status: "PRIVATE",
+                createdByUserId: userId,
+              },
             });
           }
           ingredientConnects.push({
@@ -731,7 +771,8 @@ export const backupService = {
 
         if (hi.ingredientName) {
           const ing = await prisma.ingredient.findFirst({
-            where: { name: hi.ingredientName, status: "GLOBAL" },
+            where: ingredientForUser(hi.ingredientName, userId),
+            orderBy: { status: "asc" },
           });
           if (ing) ingredientId = ing.id;
         }
@@ -770,7 +811,8 @@ export const backupService = {
         skipped = 0;
       for (const si of data.shoppingItems) {
         const ing = await prisma.ingredient.findFirst({
-          where: { name: si.ingredientName, status: "GLOBAL" },
+          where: ingredientForUser(si.ingredientName, userId),
+          orderBy: { status: "asc" },
         });
         if (!ing) {
           skipped++;
@@ -798,7 +840,8 @@ export const backupService = {
           skipped = 0;
         for (const t of data.thresholds.ingredients) {
           const ing = await prisma.ingredient.findFirst({
-            where: { name: t.ingredientName, status: "GLOBAL" },
+            where: ingredientForUser(t.ingredientName, userId),
+            orderBy: { status: "asc" },
           });
           if (!ing) {
             skipped++;
@@ -1003,7 +1046,8 @@ export const backupService = {
         updated = 0;
       for (const o of data.ingredientOverrides) {
         const ing = await prisma.ingredient.findFirst({
-          where: { name: o.ingredientName, status: "GLOBAL" },
+          where: ingredientForUser(o.ingredientName, userId),
+          orderBy: { status: "asc" },
         });
         if (!ing) {
           skipped++;
@@ -1049,7 +1093,8 @@ export const backupService = {
         updated = 0;
       for (const o of data.ingredientConversionOverrides) {
         const ing = await prisma.ingredient.findFirst({
-          where: { name: o.ingredientName, status: "GLOBAL" },
+          where: ingredientForUser(o.ingredientName, userId),
+          orderBy: { status: "asc" },
         });
         if (!ing) {
           skipped++;
@@ -1129,7 +1174,8 @@ export const backupService = {
         }
         for (const si of s.ingredients || []) {
           const ing = await prisma.ingredient.findFirst({
-            where: { name: si.ingredientName, status: "GLOBAL" },
+            where: ingredientForUser(si.ingredientName, userId),
+            orderBy: { status: "asc" },
           });
           if (!ing) continue;
           await prisma.userStoreIngredient.upsert({
@@ -1223,8 +1269,31 @@ export const backupService = {
     return { mode, results };
   },
 
+  /** Restaura una copia global: o entra completa o no cambia nada. */
   async importGlobal(jsonData: any, mode: "overwrite" | "keep" | "review") {
     const data = jsonData.data || jsonData;
+    // Sobrescribir vacía antes las tablas: sin estas listas no es una copia global.
+    if (
+      mode === "overwrite" &&
+      !["users", "ingredients", "recipes"].every((key) =>
+        Array.isArray(data[key]),
+      )
+    ) {
+      throw new Error(
+        "El archivo no es una copia global completa. No se ha cambiado nada",
+      );
+    }
+    return prisma.$transaction(
+      (tx) => this.importGlobalIn(tx, data, mode),
+      IMPORT_TRANSACTION,
+    );
+  },
+
+  async importGlobalIn(
+    prisma: Prisma.TransactionClient,
+    data: any,
+    mode: "overwrite" | "keep" | "review",
+  ) {
     const results: Record<
       string,
       { created: number; skipped: number; updated: number }
@@ -1297,9 +1366,15 @@ export const backupService = {
             skipped++;
             continue;
           }
+          const usernameFree =
+            !!u.username &&
+            !(await prisma.user.findFirst({
+              where: { username: { equals: u.username, mode: "insensitive" } },
+            }));
           const newUser = await prisma.user.create({
             data: {
               email: u.email,
+              username: usernameFree ? u.username : null,
               password: u.passwordHash,
               name: u.name ?? u.email,
               role: u.role ?? "USER",
@@ -1616,19 +1691,18 @@ export const backupService = {
           skipped++;
           continue;
         }
-        await prisma.ingredientTagAssignment
-          .upsert({
-            where: {
-              ingredientId_tagId_userId: {
-                ingredientId: ingId,
-                tagId,
-                userId: userId ?? 0,
-              },
-            } as any,
-            create: { ingredientId: ingId, tagId, userId },
-            update: {},
-          })
-          .catch(() => skipped++);
+        // Con userId nulo (asignación pública) la clave compuesta no sirve
+        const assigned = await prisma.ingredientTagAssignment.findFirst({
+          where: { ingredientId: ingId, tagId, userId: userId ?? null },
+          select: { id: true },
+        });
+        if (assigned) {
+          skipped++;
+          continue;
+        }
+        await prisma.ingredientTagAssignment.create({
+          data: { ingredientId: ingId, tagId, userId: userId ?? null },
+        });
         created++;
       }
       results.ingredientTagAssignments = { created, skipped, updated: 0 };
@@ -2639,6 +2713,7 @@ export const backupService = {
         select: {
           id: true,
           email: true,
+          username: true,
           password: true,
           name: true,
           role: true,
@@ -2837,6 +2912,7 @@ export const backupService = {
       data: {
         users: users.map((u) => ({
           email: u.email,
+          username: u.username,
           passwordHash: u.password,
           name: u.name,
           role: u.role,

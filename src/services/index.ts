@@ -13,3 +13,6 @@ export { alertService } from "./alert.service";
 export { backupService } from "./backup.service";
 export { pdfService } from "./pdf.service";
 export { workoutService } from "./workout.service";
+export { sessionService } from "./session.service";
+export { accessKeyService } from "./accessKey.service";
+export { assistantService } from "./assistant.service";

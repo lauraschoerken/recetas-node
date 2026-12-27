@@ -33,7 +33,7 @@ Copy `.env.example` to `.env` and replace its placeholders. Do not commit `.env`
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | PostgreSQL connection used by Prisma. Development and test databases must be different. |
-| `JWT_SECRET` | Yes | Private, high-entropy secret used to sign authentication tokens. |
+| `JWT_SECRET` | Yes | Private, high-entropy secret used to sign sessions. The API does not start without it. |
 | `PORT` | No | HTTP port; defaults to `3001`. |
 | `CORS_ALLOWED_ORIGINS` | Deployment | Comma-separated browser origins allowed by CORS. Local fallback origins are used when omitted. |
 | `JSON_BODY_LIMIT` | No | Express JSON/import size limit; defaults to `10mb`. |
@@ -41,9 +41,25 @@ Copy `.env.example` to `.env` and replace its placeholders. Do not commit `.env`
 | `SMTP_HOST`, `SMTP_PORT` | Email | SMTP server; default host/port are `smtp.gmail.com:587`. |
 | `SMTP_USER`, `SMTP_PASS` | Email | SMTP credentials. Invitation email is skipped when they are absent. |
 | `SMTP_FROM` | No | Sender address; falls back to `SMTP_USER` and then `noreply@recetas.app`. |
-| `ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD` | Bootstrap | Credentials used by the administrative bootstrap. Set explicit safe values before running outside an isolated local environment. |
+| `ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD` | Bootstrap | Create the first admin account. Without an email and password none is created: there are no default credentials. |
 | `NODE_ENV` | Tests/deployment | Runtime mode. Jest sets it to `test`. |
 | `ALLOW_TEST_ENDPOINTS` | Tests only | Enables destructive test cleanup endpoints when `true`. Never enable in production. |
+
+## Sign-in and sessions
+
+- Sign in with an email or username, case-insensitively. The username is optional and set in the profile.
+- Passwords can be any length from one character. Ten failures in a row lock the account for a few minutes.
+- Each sign-in opens a one-year session that can be listed and closed from the profile. Changing the password closes the others.
+- An admin can set a new password for someone else but can never see the old one.
+
+## Connect an assistant
+
+Each person can create a key in their profile so their own assistant can read their recipes or, if allowed, create and edit their own. The key is shown once and can be removed at any time. It gives no access to the account, deletes nothing and never carries admin rights.
+
+- Address: `https://<your-server>/api/mcp` (MCP over HTTP).
+- Header: `Authorization: Bearer ma_…`.
+
+It works with programs that let you set that header.
 
 ## Build and run
 
@@ -52,7 +68,7 @@ npm run build
 npm start
 ```
 
-`npm start` runs the compiled `dist/index.js`. The Docker workflow builds and publishes an image when `develop` is updated; that does not by itself prove or perform a production deployment.
+`npm start` runs the compiled `dist/index.js`. The workflow tests every change on `develop`, `master` and pull requests. Only `master` publishes: the `latest` image, the `package.json` version and its `vX.Y.Z` tag. Publishing does not deploy anything by itself.
 
 ## Tests
 
@@ -71,10 +87,6 @@ npm run test:coverage
 ```
 
 **Destructive behavior:** Jest's global setup first runs `prisma migrate deploy`. If that fails, it runs `prisma db push --force-reset --accept-data-loss` against the `DATABASE_URL` loaded from `.env.test`. The `npm run test:db:setup` script also force-resets a hard-coded local database. Never run either command with a production, shared, or valuable database URL.
-
-### Verification status
-
-On 6 November 2026, a dependency-free copy completed `npm ci` and `npm run build`. The test command was attempted only with the configured `recipes_db_test` target, but PostgreSQL was not available on port `5432`; no test cases ran and no other database was used.
 
 ## Local, test, and deployed environments
 

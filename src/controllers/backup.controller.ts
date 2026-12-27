@@ -118,7 +118,12 @@ export class BackupController {
       };
     }
     try {
-      return await backupService.importData(body.data, req.userId!, body.mode);
+      return await backupService.importData(
+        body.data,
+        req.userId!,
+        body.mode,
+        req.userRole,
+      );
     } catch (e: any) {
       throw { httpCode: 400, message: e.message };
     }

@@ -96,6 +96,55 @@ export class ProductController {
 
   /**
    * @swagger
+   * /api/products/hidden:
+   *   get:
+   *     tags: [Productos]
+   *     summary: Listar los productos ocultados por el usuario
+   *     security:
+   *       - bearerAuth: []
+   *     responses:
+   *       200:
+   *         description: Lista de productos ocultados
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: array
+   *               items:
+   *                 $ref: '#/components/schemas/Product'
+   */
+  @Get("/hidden")
+  async getHiddenProducts(@Req() req: AuthRequest) {
+    return productService.getHiddenProducts(req.userId!);
+  }
+
+  /**
+   * @swagger
+   * /api/products/proposals:
+   *   get:
+   *     tags: [Productos]
+   *     summary: Listar propuestas de cambio (admin ve todas, usuario ve las suyas)
+   *     security:
+   *       - bearerAuth: []
+   *     parameters:
+   *       - in: query
+   *         name: status
+   *         schema:
+   *           type: string
+   *           enum: [PENDING, ACCEPTED, REJECTED]
+   *     responses:
+   *       200:
+   *         description: Lista de propuestas
+   */
+  @Get("/proposals")
+  async getProposals(@Req() req: AuthRequest) {
+    return productService.getProposals(
+      req.userId!,
+      (req as any).userRole || "USER",
+    );
+  }
+
+  /**
+   * @swagger
    * /api/products/{id}:
    *   get:
    *     tags: [Productos]
@@ -157,7 +206,7 @@ export class ProductController {
     return productService.create(req.userId!, {
       name: body.name,
       imageUrl: body.imageUrl,
-      isGlobal: body.isGlobal,
+      isGlobal: req.userRole === "ADMIN" && body.isGlobal === true,
     });
   }
 
@@ -473,29 +522,6 @@ export class ProductController {
     return { success: true };
   }
 
-  /**
-   * @swagger
-   * /api/products/hidden:
-   *   get:
-   *     tags: [Productos]
-   *     summary: Listar los productos ocultados por el usuario
-   *     security:
-   *       - bearerAuth: []
-   *     responses:
-   *       200:
-   *         description: Lista de productos ocultados
-   *         content:
-   *           application/json:
-   *             schema:
-   *               type: array
-   *               items:
-   *                 $ref: '#/components/schemas/Product'
-   */
-  @Get("/hidden")
-  async getHiddenProducts(@Req() req: AuthRequest) {
-    return productService.getHiddenProducts(req.userId!);
-  }
-
   // ── Propuestas de cambio ──────────────────────────────────────────────
 
   /**
@@ -545,32 +571,6 @@ export class ProductController {
       currentValue: body.currentValue,
       proposedValue: body.proposedValue,
     });
-  }
-
-  /**
-   * @swagger
-   * /api/products/proposals:
-   *   get:
-   *     tags: [Productos]
-   *     summary: Listar propuestas de cambio (admin ve todas, usuario ve las suyas)
-   *     security:
-   *       - bearerAuth: []
-   *     parameters:
-   *       - in: query
-   *         name: status
-   *         schema:
-   *           type: string
-   *           enum: [PENDING, ACCEPTED, REJECTED]
-   *     responses:
-   *       200:
-   *         description: Lista de propuestas
-   */
-  @Get("/proposals")
-  async getProposals(@Req() req: AuthRequest) {
-    return productService.getProposals(
-      req.userId!,
-      (req as any).userRole || "USER",
-    );
   }
 
   /**

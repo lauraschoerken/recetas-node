@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { findOrCreateIngredient } from "../utils/findOrCreateIngredient";
 import {
   CreateRecipeDto,
   UpdateRecipeDto,
@@ -80,7 +81,7 @@ const recipeInclude = {
 
 export class RecipeService {
   private async publishRecipeIngredients(recipeId: number): Promise<void> {
-    await prisma.ingredient.updateMany({
+    const pending = await prisma.ingredient.findMany({
       where: {
         status: { not: "GLOBAL" },
         OR: [
@@ -92,8 +93,21 @@ export class RecipeService {
           },
         ],
       },
-      data: { status: "GLOBAL", createdByUserId: null },
+      select: { id: true, name: true },
     });
+    for (const { id, name } of pending) {
+      // Los nombres públicos no se repiten. Si ya hay uno igual, este se queda
+      // privado: sigue viéndose dentro de la receta pública.
+      const taken = await prisma.ingredient.findFirst({
+        where: { name, status: "GLOBAL" },
+        select: { id: true },
+      });
+      if (taken) continue;
+      await prisma.ingredient.update({
+        where: { id },
+        data: { status: "GLOBAL", createdByUserId: null },
+      });
+    }
   }
 
   async getAll(
@@ -456,209 +470,270 @@ export class RecipeService {
     )[0];
   }
 
-  async create(
-    data: CreateRecipeDto,
+  /** Resuelve los ingredientes antes de guardar nada de la receta. */
+  private async prepareIngredients(
+    ingredients: NonNullable<CreateRecipeDto["ingredients"]>,
     userId: number,
-  ): Promise<RecipeWithComponents> {
-    // Verificar que el usuario existe
-    const user = await prisma.user.findUnique({ where: { id: userId } });
-
-    if (!user) {
-      throw new Error(`User with id ${userId} does not exist`);
-    }
-
-    // Paso 1: Preparar ingredientes si existen
-    const ingredientData: {
+    userRole?: string,
+  ) {
+    const prepared: {
       quantity: number;
       unit: string;
       ingredientId: number;
       variantId: number | null;
       cookedVariantId: number | null;
     }[] = [];
-    const validIngredients = (data.ingredients || []).filter(
-      (ing) => ing.name && ing.name.trim() !== "",
-    );
 
-    for (const ing of validIngredients) {
+    for (const ing of ingredients) {
       const ingredient = ing.ingredientId
         ? await prisma.ingredient.findUnique({
             where: { id: ing.ingredientId },
-            include: { variants: true, conversions: true },
+            include: { variants: true },
           })
-        : await this.getOrCreateIngredient(
+        : await findOrCreateIngredient(
             ing.name,
             ing.unit,
-            (ing as any).imageUrl,
+            userId,
+            userRole,
           );
 
-      if ((ing as any).imageUrl && ingredient) {
-        const hasImage = ingredient.imageUrl?.trim();
-        if (!hasImage || hasImage !== String((ing as any).imageUrl).trim()) {
-          await prisma.ingredient.update({
-            where: { id: ingredient.id },
-            data: { imageUrl: String((ing as any).imageUrl).trim() },
-          });
-        }
-      }
-
       if (!ingredient) {
-        throw new Error(
-          `No se encontró el ingrediente con id ${ing.ingredientId}`,
-        );
+        throw {
+          httpCode: 400,
+          message: `No se encontró el ingrediente con id ${ing.ingredientId}`,
+        };
+      }
+      if (prepared.some((item) => item.ingredientId === ingredient.id)) {
+        throw {
+          httpCode: 400,
+          message: `El ingrediente "${ingredient.name}" está repetido. Suma las cantidades en una sola línea`,
+        };
       }
 
-      let variantId = (ing as any).variantId || null;
-      let cookedVariantId = (ing as any).cookedVariantId || null;
-
-      // Si no se especifica variante, usar la por defecto
-      if (!variantId) {
-        const variants = await prisma.ingredientVariant.findMany({
-          where: { ingredientId: ingredient.id },
+      // La foto del catálogo común solo se completa si falta.
+      const imageUrl = ing.imageUrl ? String(ing.imageUrl).trim() : "";
+      const ownsIngredient =
+        userRole === "ADMIN" || ingredient.createdByUserId === userId;
+      if (
+        imageUrl &&
+        imageUrl !== ingredient.imageUrl &&
+        (ownsIngredient ||
+          (ingredient.status === "GLOBAL" && !ingredient.imageUrl?.trim()))
+      ) {
+        await prisma.ingredient.update({
+          where: { id: ingredient.id },
+          data: { imageUrl },
         });
-        const defaultVariant = variants.find((v) => v.isDefault) || variants[0];
-        variantId = defaultVariant?.id || null;
       }
 
-      ingredientData.push({
+      prepared.push({
         quantity: ing.quantity,
         unit: ing.unit,
         ingredientId: ingredient.id,
-        variantId,
-        cookedVariantId,
+        ...(await this.resolveVariants(ingredient.id, ing)),
       });
     }
 
-    // Paso 2: Crear la receta base (sin relaciones anidadas)
-    const recipeData: any = {
-      title: data.title,
-      description: data.description || null,
-      instructions: data.instructions || null,
-      imageUrl: data.imageUrl || null,
-      cookTimeMinutes: data.cookTimeMinutes || null,
-      difficulty: data.difficulty || null,
-      servings: data.servings || 4,
-      isPublic: data.isPublic || false,
-      userId,
-      // Macros manuales
-      customCalories: (data as any).customCalories || null,
-      customProtein: (data as any).customProtein || null,
-      customCarbs: (data as any).customCarbs || null,
-      customFat: (data as any).customFat || null,
-      customFiber: (data as any).customFiber || null,
-      defaultLocation: data.defaultLocation || null,
-    };
+    return prepared;
+  }
 
-    const recipe = await prisma.recipe.create({
-      data: recipeData,
+  /** Estados elegidos, o el de compra por defecto si no se indica. */
+  private async resolveVariants(
+    ingredientId: number,
+    chosen: { variantId?: number | null; cookedVariantId?: number | null },
+  ) {
+    const variants = await prisma.ingredientVariant.findMany({
+      where: { ingredientId },
     });
+    const find = (id?: number | null) =>
+      id ? (variants.find((variant) => variant.id === id)?.id ?? null) : null;
+    return {
+      variantId:
+        find(chosen.variantId) ??
+        (variants.find((variant) => variant.isDefault) ?? variants[0])?.id ??
+        null,
+      cookedVariantId: find(chosen.cookedVariantId),
+    };
+  }
 
-    // Paso 2.5: Crear ingredientes por separado
-    for (const ing of ingredientData) {
-      await prisma.recipeIngredient.create({
-        data: {
-          recipeId: recipe.id,
-          ingredientId: ing.ingredientId,
-          quantity: ing.quantity,
-          unit: ing.unit,
-          variantId: ing.variantId,
-          cookedVariantId: ing.cookedVariantId,
+  /** Resuelve las partes de la receta antes de guardar nada. */
+  private async prepareComponents(
+    components: NonNullable<CreateRecipeDto["components"]>,
+    userId: number,
+    userRole?: string,
+    recipeId?: number,
+  ) {
+    const linkedIds = Array.from(
+      new Set(
+        components
+          .flatMap((component) => component.options ?? [])
+          .map((option) => option.recipeId)
+          .filter((id): id is number => !!id && id !== recipeId),
+      ),
+    );
+    if (linkedIds.length > 0 && userRole !== "ADMIN") {
+      const usable = await prisma.recipe.count({
+        where: {
+          id: { in: linkedIds },
+          OR: [
+            { userId },
+            { isPublic: true },
+            // Las que ya estaban enlazadas se conservan.
+            ...(recipeId
+              ? [{ usedInOptions: { some: { component: { recipeId } } } }]
+              : []),
+          ],
         },
       });
-    }
-
-    // Paso 3: Crear componentes si existen
-    if (data.components && data.components.length > 0) {
-      for (let i = 0; i < data.components.length; i++) {
-        const comp = data.components[i];
-
-        // Crear el componente
-        const component = await prisma.recipeComponent.create({
-          data: {
-            name: comp.name,
-            sortOrder: comp.sortOrder ?? i,
-            isOptional: comp.isOptional || false,
-            defaultEnabled: comp.defaultEnabled !== false,
-            recipeId: recipe.id,
-          },
-        });
-
-        // Crear las opciones del componente
-        if (comp.options && comp.options.length > 0) {
-          for (const opt of comp.options) {
-            let ingredientId: number | null = null;
-            let variantId: number | null = null;
-            let cookedVariantId: number | null =
-              (opt as any).cookedVariantId || null;
-
-            if (opt.ingredientId) {
-              const ingredient = await prisma.ingredient.findUnique({
-                where: { id: opt.ingredientId },
-                include: { variants: true },
-              });
-              if (!ingredient) {
-                throw new Error(
-                  `No se encontró el ingrediente con id ${opt.ingredientId}`,
-                );
-              }
-              ingredientId = ingredient.id;
-
-              const variants = await prisma.ingredientVariant.findMany({
-                where: { ingredientId: ingredient.id },
-              });
-              const defaultVariant =
-                variants.find((v) => v.isDefault) || variants[0];
-              variantId = defaultVariant?.id || null;
-            } else if (opt.ingredientName) {
-              const ingredient = await this.getOrCreateIngredient(
-                opt.ingredientName,
-                opt.unit || "g",
-              );
-              ingredientId = ingredient.id;
-
-              const variants = await prisma.ingredientVariant.findMany({
-                where: { ingredientId: ingredient.id },
-              });
-              const defaultVariant =
-                variants.find((v) => v.isDefault) || variants[0];
-              variantId = defaultVariant?.id || null;
-            }
-
-            await prisma.recipeComponentOption.create({
-              data: {
-                name: opt.name,
-                isDefault: opt.isDefault || false,
-                componentId: component.id,
-                recipeId:
-                  opt.recipeId && opt.recipeId !== recipe.id
-                    ? opt.recipeId
-                    : null,
-                ingredientId,
-                variantId,
-                cookedVariantId,
-                quantity: opt.quantity || null,
-                unit: opt.unit || null,
-                recipeServings: opt.recipeServings || null,
-              },
-            });
-          }
-        }
+      if (usable !== linkedIds.length) {
+        throw {
+          httpCode: 400,
+          message: "Alguna receta incluida no existe o no tienes acceso a ella",
+        };
       }
     }
+
+    const prepared: {
+      name: string;
+      sortOrder: number;
+      isOptional: boolean;
+      defaultEnabled: boolean;
+      options: {
+        create: {
+          name: string;
+          isDefault: boolean;
+          recipeId: number | null;
+          ingredientId: number | null;
+          variantId: number | null;
+          cookedVariantId: number | null;
+          quantity: number | null;
+          unit: string | null;
+          recipeServings: number | null;
+        }[];
+      };
+    }[] = [];
+
+    for (const [index, component] of components.entries()) {
+      const options: (typeof prepared)[number]["options"]["create"] = [];
+      for (const option of component.options ?? []) {
+        let ingredientId: number | null = null;
+        if (option.ingredientId) {
+          const ingredient = await prisma.ingredient.findUnique({
+            where: { id: option.ingredientId },
+            select: { id: true },
+          });
+          if (!ingredient) {
+            throw {
+              httpCode: 400,
+              message: `No se encontró el ingrediente con id ${option.ingredientId}`,
+            };
+          }
+          ingredientId = ingredient.id;
+        } else if (option.ingredientName) {
+          ingredientId = (
+            await findOrCreateIngredient(
+              option.ingredientName,
+              option.unit || "g",
+              userId,
+              userRole,
+            )
+          ).id;
+        }
+
+        options.push({
+          name: option.name,
+          isDefault: option.isDefault || false,
+          recipeId:
+            option.recipeId && option.recipeId !== recipeId
+              ? option.recipeId
+              : null,
+          ingredientId,
+          ...(ingredientId
+            ? await this.resolveVariants(ingredientId, option)
+            : { variantId: null, cookedVariantId: null }),
+          quantity: option.quantity || null,
+          unit: option.unit || null,
+          recipeServings: option.recipeServings || null,
+        });
+      }
+      prepared.push({
+        name: component.name,
+        sortOrder: component.sortOrder ?? index,
+        isOptional: component.isOptional || false,
+        defaultEnabled: component.defaultEnabled !== false,
+        options: { create: options },
+      });
+    }
+
+    return prepared;
+  }
+
+  private async loadSaved(
+    id: number,
+    userId: number,
+  ): Promise<RecipeWithComponents> {
+    const recipe = await prisma.recipe.findUniqueOrThrow({
+      where: { id },
+      include: recipeInclude,
+    });
+    const mapped = this.mapRecipe(recipe, recipe.user.name);
+    return (
+      await this.applyUserConversionOverridesToRecipes([mapped], userId)
+    )[0];
+  }
+
+  async create(
+    data: CreateRecipeDto,
+    userId: number,
+    userRole?: string,
+  ): Promise<RecipeWithComponents> {
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) {
+      throw new Error(`User with id ${userId} does not exist`);
+    }
+
+    const ingredients = await this.prepareIngredients(
+      (data.ingredients || []).filter(
+        (ing) => ing.name && ing.name.trim() !== "",
+      ),
+      userId,
+      userRole,
+    );
+    const components = await this.prepareComponents(
+      data.components || [],
+      userId,
+      userRole,
+    );
+
+    // Todo se guarda en una sola operación: o entra completa o no entra.
+    const recipe = await prisma.recipe.create({
+      data: {
+        title: data.title,
+        description: data.description || null,
+        instructions: data.instructions || null,
+        imageUrl: data.imageUrl || null,
+        cookTimeMinutes: data.cookTimeMinutes || null,
+        difficulty: data.difficulty || null,
+        servings: data.servings || 4,
+        isPublic: data.isPublic || false,
+        userId,
+        // Macros manuales
+        customCalories: (data as any).customCalories || null,
+        customProtein: (data as any).customProtein || null,
+        customCarbs: (data as any).customCarbs || null,
+        customFat: (data as any).customFat || null,
+        customFiber: (data as any).customFiber || null,
+        defaultLocation: data.defaultLocation || null,
+        ingredients: { create: ingredients },
+        components: { create: components },
+      },
+      select: { id: true, isPublic: true },
+    });
 
     if (recipe.isPublic) {
       await this.publishRecipeIngredients(recipe.id);
     }
-
-    // Paso 4: Recargar y devolver la receta completa
-    const fullRecipe = await prisma.recipe.findUnique({
-      where: { id: recipe.id },
-      include: recipeInclude,
-    });
-
-    const mappedCreate = this.mapRecipe(fullRecipe!, fullRecipe!.user.name);
-    return (
-      await this.applyUserConversionOverridesToRecipes([mappedCreate], userId)
-    )[0];
+    return this.loadSaved(recipe.id, userId);
   }
 
   async update(
@@ -673,183 +748,50 @@ export class RecipeService {
 
     if (!existing) return null;
 
-    // Eliminar ingredientes existentes si se envían nuevos
-    if (data.ingredients) {
-      await prisma.recipeIngredient.deleteMany({
-        where: { recipeId: id },
-      });
-    }
+    const ingredients =
+      data.ingredients &&
+      (await this.prepareIngredients(data.ingredients, userId, userRole));
+    const components =
+      data.components &&
+      (await this.prepareComponents(data.components, userId, userRole, id));
 
-    // Eliminar componentes existentes si se envían nuevos
-    if (data.components) {
-      await prisma.recipeComponent.deleteMany({
-        where: { recipeId: id },
-      });
-    }
-
-    // Preparar ingredientes si existen
-    const ingredientData: {
-      quantity: number;
-      unit: string;
-      ingredientId: number;
-      variantId: number | null;
-      cookedVariantId: number | null;
-    }[] = [];
-    if (data.ingredients && data.ingredients.length > 0) {
-      for (const ing of data.ingredients) {
-        const ingredient = ing.ingredientId
-          ? await prisma.ingredient.findUnique({
-              where: { id: ing.ingredientId },
-              include: { variants: true, conversions: true },
-            })
-          : await this.getOrCreateIngredient(ing.name, ing.unit);
-
-        if (!ingredient) {
-          throw new Error(
-            `No se encontró el ingrediente con id ${ing.ingredientId}`,
-          );
-        }
-
-        let variantId = (ing as any).variantId || null;
-        let cookedVariantId = (ing as any).cookedVariantId || null;
-
-        // Si no se especifica variante de compra, usar la por defecto
-        if (!variantId) {
-          const variants = await prisma.ingredientVariant.findMany({
-            where: { ingredientId: ingredient.id },
-          });
-          const defaultVariant =
-            variants.find((v) => v.isDefault) || variants[0];
-          variantId = defaultVariant?.id || null;
-        }
-
-        ingredientData.push({
-          quantity: ing.quantity,
-          unit: ing.unit,
-          ingredientId: ingredient.id,
-          variantId,
-          cookedVariantId,
-        });
+    // Quitar lo anterior y poner lo nuevo va junto: si algo falla, la receta
+    // se queda como estaba.
+    await prisma.$transaction(async (tx) => {
+      if (ingredients) {
+        await tx.recipeIngredient.deleteMany({ where: { recipeId: id } });
       }
-    }
-
-    // Actualizar receta base
-    await prisma.recipe.update({
-      where: { id },
-      data: {
-        title: data.title,
-        description: data.description,
-        instructions: data.instructions,
-        imageUrl: data.imageUrl,
-        cookTimeMinutes: data.cookTimeMinutes,
-        difficulty: data.difficulty,
-        servings: data.servings,
-        isPublic: data.isPublic,
-        // Macros manuales
-        customCalories: (data as any).customCalories,
-        customProtein: (data as any).customProtein,
-        customCarbs: (data as any).customCarbs,
-        customFat: (data as any).customFat,
-        customFiber: (data as any).customFiber,
-        defaultLocation: data.defaultLocation,
-        ...(ingredientData.length > 0 && {
-          ingredients: {
-            create: ingredientData,
-          },
-        }),
-      },
+      if (components) {
+        await tx.recipeComponent.deleteMany({ where: { recipeId: id } });
+      }
+      await tx.recipe.update({
+        where: { id },
+        data: {
+          title: data.title,
+          description: data.description,
+          instructions: data.instructions,
+          imageUrl: data.imageUrl,
+          cookTimeMinutes: data.cookTimeMinutes,
+          difficulty: data.difficulty,
+          servings: data.servings,
+          isPublic: data.isPublic,
+          // Macros manuales
+          customCalories: (data as any).customCalories,
+          customProtein: (data as any).customProtein,
+          customCarbs: (data as any).customCarbs,
+          customFat: (data as any).customFat,
+          customFiber: (data as any).customFiber,
+          defaultLocation: data.defaultLocation,
+          ...(ingredients && { ingredients: { create: ingredients } }),
+          ...(components && { components: { create: components } }),
+        },
+      });
     });
 
-    // Crear componentes si existen
-    if (data.components && data.components.length > 0) {
-      for (let i = 0; i < data.components.length; i++) {
-        const comp = data.components[i];
-
-        const component = await prisma.recipeComponent.create({
-          data: {
-            name: comp.name,
-            sortOrder: comp.sortOrder ?? i,
-            isOptional: comp.isOptional || false,
-            defaultEnabled: comp.defaultEnabled !== false,
-            recipeId: id,
-          },
-        });
-
-        if (comp.options && comp.options.length > 0) {
-          for (const opt of comp.options) {
-            let ingredientId: number | null = null;
-            let variantId: number | null = null;
-            let cookedVariantId: number | null =
-              (opt as any).cookedVariantId || null;
-
-            if (opt.ingredientId) {
-              const ingredient = await prisma.ingredient.findUnique({
-                where: { id: opt.ingredientId },
-                include: { variants: true },
-              });
-              if (!ingredient) {
-                throw new Error(
-                  `No se encontró el ingrediente con id ${opt.ingredientId}`,
-                );
-              }
-              ingredientId = ingredient.id;
-
-              const variants = await prisma.ingredientVariant.findMany({
-                where: { ingredientId: ingredient.id },
-              });
-              const defaultVariant =
-                variants.find((v) => v.isDefault) || variants[0];
-              variantId = defaultVariant?.id || null;
-            } else if (opt.ingredientName) {
-              const ingredient = await this.getOrCreateIngredient(
-                opt.ingredientName,
-                opt.unit || "g",
-              );
-              ingredientId = ingredient.id;
-
-              const variants = await prisma.ingredientVariant.findMany({
-                where: { ingredientId: ingredient.id },
-              });
-              const defaultVariant =
-                variants.find((v) => v.isDefault) || variants[0];
-              variantId = defaultVariant?.id || null;
-            }
-
-            await prisma.recipeComponentOption.create({
-              data: {
-                name: opt.name,
-                isDefault: opt.isDefault || false,
-                componentId: component.id,
-                recipeId:
-                  opt.recipeId && opt.recipeId !== id ? opt.recipeId : null,
-                ingredientId,
-                variantId,
-                cookedVariantId,
-                quantity: opt.quantity || null,
-                unit: opt.unit || null,
-                recipeServings: opt.recipeServings || null,
-              },
-            });
-          }
-        }
-      }
-    }
-
-    const isPublicAfterUpdate = data.isPublic ?? existing.isPublic;
-    if (isPublicAfterUpdate) {
+    if (data.isPublic ?? existing.isPublic) {
       await this.publishRecipeIngredients(id);
     }
-
-    // Recargar y devolver
-    const fullRecipe = await prisma.recipe.findUnique({
-      where: { id },
-      include: recipeInclude,
-    });
-
-    const mappedUpdate = this.mapRecipe(fullRecipe!, fullRecipe!.user.name);
-    return (
-      await this.applyUserConversionOverridesToRecipes([mappedUpdate], userId)
-    )[0];
+    return this.loadSaved(id, userId);
   }
 
   async delete(
@@ -868,63 +810,6 @@ export class RecipeService {
     });
 
     return true;
-  }
-
-  private async getOrCreateIngredient(
-    name: string,
-    unit: string,
-    imageUrl?: string | null,
-  ) {
-    const trimmed = name.trim();
-    const normalizedName =
-      trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
-
-    // Buscar primero de forma case-insensitive
-    let ingredient = await prisma.ingredient.findFirst({
-      where: {
-        name: { equals: normalizedName, mode: "insensitive" },
-      },
-      include: { variants: true },
-    });
-
-    if (!ingredient) {
-      const baseUnit = unit === "g" || unit === "ml" ? unit : "g";
-      ingredient = await prisma.ingredient.create({
-        data: {
-          name: normalizedName,
-          unit: baseUnit,
-          imageUrl: imageUrl?.trim() || null,
-          variants: {
-            create: {
-              name: "Crudo",
-              isDefault: true,
-            },
-          },
-        },
-        include: { variants: true },
-      });
-    } else if (
-      imageUrl &&
-      imageUrl.trim() &&
-      ingredient.imageUrl !== imageUrl.trim()
-    ) {
-      ingredient = await prisma.ingredient.update({
-        where: { id: ingredient.id },
-        data: { imageUrl: imageUrl.trim() },
-        include: { variants: true },
-      });
-    } else if (!ingredient.variants || ingredient.variants.length === 0) {
-      // Si existe pero no tiene variantes, crear la variante por defecto
-      await prisma.ingredientVariant.create({
-        data: {
-          name: "Crudo",
-          isDefault: true,
-          ingredientId: ingredient.id,
-        },
-      });
-    }
-
-    return ingredient;
   }
 
   private getQuantityInGrams(
@@ -1643,6 +1528,7 @@ export class RecipeService {
     carbs: number | null | undefined,
     fat: number | null | undefined,
     fiber: number | null | undefined,
+    canOverwrite: boolean,
   ): Promise<number | null> {
     const safeName = this.normalizeIngredientName(variantName) || "Crudo";
     const ingredient = await prisma.ingredient.findUnique({
@@ -1654,6 +1540,11 @@ export class RecipeService {
     let variant = ingredient.variants.find(
       (v) => v.name.toLowerCase() === safeName.toLowerCase(),
     );
+    // En el catálogo común, importar solo completa los datos que faltan.
+    const merge = (
+      incoming: number | null | undefined,
+      current: number | null,
+    ) => (canOverwrite ? (incoming ?? current) : (current ?? incoming));
 
     if (!variant) {
       variant = await prisma.ingredientVariant.create({
@@ -1673,12 +1564,14 @@ export class RecipeService {
       variant = await prisma.ingredientVariant.update({
         where: { id: variant.id },
         data: {
-          weightFactor: weightFactor ?? variant.weightFactor,
-          calories: calories ?? variant.calories,
-          protein: protein ?? variant.protein,
-          carbs: carbs ?? variant.carbs,
-          fat: fat ?? variant.fat,
-          fiber: fiber ?? variant.fiber,
+          weightFactor: canOverwrite
+            ? (weightFactor ?? variant.weightFactor)
+            : variant.weightFactor,
+          calories: merge(calories, variant.calories),
+          protein: merge(protein, variant.protein),
+          carbs: merge(carbs, variant.carbs),
+          fat: merge(fat, variant.fat),
+          fiber: merge(fiber, variant.fiber),
         },
       });
     }
@@ -1837,10 +1730,20 @@ export class RecipeService {
       );
     }
 
+    const canOverwrite =
+      ingredient.createdByUserId === userId ||
+      (
+        await prisma.user.findUnique({
+          where: { id: userId },
+          select: { role: true },
+        })
+      )?.role === "ADMIN";
+
     if (
       imageUrl &&
       imageUrl.trim() &&
-      ingredient.imageUrl !== imageUrl.trim()
+      ingredient.imageUrl !== imageUrl.trim() &&
+      (canOverwrite || !ingredient.imageUrl?.trim())
     ) {
       ingredient = await prisma.ingredient.update({
         where: { id: ingredient.id },
@@ -1880,11 +1783,13 @@ export class RecipeService {
         variantInput?.carbs ?? null,
         variantInput?.fat ?? null,
         variantInput?.fiber ?? null,
+        canOverwrite,
       );
       if (
-        variantInput?.isDefault === true ||
-        (index === 0 &&
-          !explicitVariantRows.some((v: any) => v?.isDefault))
+        canOverwrite &&
+        (variantInput?.isDefault === true ||
+          (index === 0 &&
+            !explicitVariantRows.some((v: any) => v?.isDefault)))
       ) {
         await prisma.ingredientVariant.updateMany({
           where: { ingredientId: ingredient.id },
@@ -1908,6 +1813,7 @@ export class RecipeService {
         (c) => c.unitName.toLowerCase() === unitName.toLowerCase(),
       );
       if (existingConversion) {
+        if (!canOverwrite) continue;
         await prisma.unitConversion.update({
           where: { id: existingConversion.id },
           data: { gramsPerUnit },
@@ -1949,6 +1855,7 @@ export class RecipeService {
         ingredientInput?.variant?.carbs ?? ingredientInput?.carbs ?? null,
         ingredientInput?.variant?.fat ?? ingredientInput?.fat ?? null,
         ingredientInput?.variant?.fiber ?? ingredientInput?.fiber ?? null,
+        canOverwrite,
       );
     } else {
       const defaultVariant =
@@ -1969,6 +1876,7 @@ export class RecipeService {
         ingredientInput?.cookedVariant?.carbs ?? null,
         ingredientInput?.cookedVariant?.fat ?? null,
         ingredientInput?.cookedVariant?.fiber ?? null,
+        canOverwrite,
       );
     }
 
@@ -2598,24 +2506,8 @@ export class RecipeService {
           : {}),
       } as any;
 
-      try {
-        await this.create(dto, userId);
-        importedCount += 1;
-      } catch (error) {
-        // create() builds the recipe and its relations in several steps. If a
-        // later relation fails, never leave a half-imported recipe behind.
-        const partialRecipe = await prisma.recipe.findFirst({
-          where: {
-            userId,
-            title: { equals: title, mode: "insensitive" },
-          },
-          select: { id: true },
-        });
-        if (partialRecipe) {
-          await prisma.recipe.delete({ where: { id: partialRecipe.id } });
-        }
-        throw error;
-      }
+      await this.create(dto, userId);
+      importedCount += 1;
     }
 
     return { importedCount, skipped };

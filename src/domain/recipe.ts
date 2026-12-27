@@ -70,6 +70,8 @@ export interface CreateComponentOptionDto {
   recipeId?: number;
   ingredientId?: number;
   ingredientName?: string;
+  variantId?: number | null;
+  cookedVariantId?: number | null;
   quantity?: number;
   unit?: string;
   recipeServings?: number;
@@ -98,6 +100,9 @@ export interface CreateRecipeDto {
     name: string;
     quantity: number;
     unit: string;
+    variantId?: number | null;
+    cookedVariantId?: number | null;
+    imageUrl?: string | null;
   }[];
   components?: CreateComponentDto[];
 }
@@ -117,6 +122,9 @@ export interface UpdateRecipeDto {
     name: string;
     quantity: number;
     unit: string;
+    variantId?: number | null;
+    cookedVariantId?: number | null;
+    imageUrl?: string | null;
   }[];
   components?: CreateComponentDto[];
 }

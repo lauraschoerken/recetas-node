@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { findOrCreateIngredient } from "../utils/findOrCreateIngredient";
 import {
   HomeItem,
   CreateHomeItemDto,
@@ -612,24 +613,9 @@ export class HomeItemService {
     let ingredientId = data.ingredientId;
 
     if (!ingredientId && !data.recipeId && data.ingredientName) {
-      const existingIngredient = await prisma.ingredient.findFirst({
-        where: {
-          name: data.ingredientName.toLowerCase().trim(),
-          status: "GLOBAL",
-        },
-      });
-
-      if (existingIngredient) {
-        ingredientId = existingIngredient.id;
-      } else {
-        const newIngredient = await prisma.ingredient.create({
-          data: {
-            name: data.ingredientName.toLowerCase().trim(),
-            unit: data.unit,
-          },
-        });
-        ingredientId = newIngredient.id;
-      }
+      ingredientId = (
+        await findOrCreateIngredient(data.ingredientName, data.unit, userId)
+      ).id;
     }
 
     const householdId = await householdService.getHouseholdId(userId);

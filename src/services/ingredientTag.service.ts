@@ -98,7 +98,10 @@ export class IngredientTagService {
       data = { ...data, name: data.name.trim() };
     }
 
-    return prisma.ingredientTag.update({ where: { id: tagId }, data });
+    return prisma.ingredientTag.update({
+      where: { id: tagId },
+      data: { name: data.name, color: data.color },
+    });
   }
 
   /** Guardar preferencias personales del usuario sobre un tag global (color override, ocultar globalmente) */
@@ -146,6 +149,7 @@ export class IngredientTagService {
   ) {
     const tag = await prisma.ingredientTag.findUnique({ where: { id: tagId } });
     if (!tag) return null;
+    if (!tag.isGlobal && tag.createdByUserId !== userId) return null;
     // Si es tag global, solo admin puede asignar globalmente (userId = null)
     const assignUserId = tag.isGlobal && userRole === "ADMIN" ? null : userId;
 

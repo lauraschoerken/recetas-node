@@ -121,13 +121,13 @@ describe("Ingredient Controller — Variantes y Conversiones", () => {
 
     it("elimina una conversión de unidad", async () => {
       const res = await request(app)
-        .delete(`/api/ingredients/${ingredientId}/conversions/${conversionId}`)
+        .delete(`/api/ingredients/conversions/${conversionId}`)
         .set("Authorization", `Bearer ${testUser.token}`);
 
       expect(res.status).toBe(204);
     });
 
-    it("no permite crear conversión duplicada para el mismo ingrediente", async () => {
+    it("repetir una conversión la actualiza en lugar de duplicarla", async () => {
       // Crear la primera conversión
       await request(app)
         .post(`/api/ingredients/${ingredientId}/conversions`)
@@ -138,10 +138,16 @@ describe("Ingredient Controller — Variantes y Conversiones", () => {
       const res = await request(app)
         .post(`/api/ingredients/${ingredientId}/conversions`)
         .set("Authorization", `Bearer ${testUser.token}`)
-        .send({ unitName: "cucharada", gramsPerUnit: 15 });
+        .send({ unitName: "cucharada", gramsPerUnit: 20 });
 
-      // Debe fallar (conflicto o error de validación)
-      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(res.status).toBe(201);
+      expect(res.body.gramsPerUnit).toBe(20);
+      const list = await request(app)
+        .get(`/api/ingredients/${ingredientId}/conversions`)
+        .set("Authorization", `Bearer ${testUser.token}`);
+      expect(
+        list.body.filter((c: any) => c.unitName === "cucharada"),
+      ).toHaveLength(1);
     });
   });
 

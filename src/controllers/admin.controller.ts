@@ -49,6 +49,50 @@ export class AdminController {
 
   /**
    * @swagger
+   * /api/admin/users:
+   *   post:
+   *     tags: [Admin]
+   *     summary: (Admin) Crear una cuenta
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [email, password, name]
+   *             properties:
+   *               email: { type: string, format: email }
+   *               password: { type: string }
+   *               name: { type: string }
+   *               username:
+   *                 type: string
+   *                 description: Opcional. Sirve para entrar en lugar del correo
+   *     responses:
+   *       201:
+   *         description: Cuenta creada
+   *       400:
+   *         description: Email o usuario en uso, o datos inválidos
+   */
+  @Post("/users")
+  @HttpCode(201)
+  async createUser(
+    @Body()
+    body: { email?: string; password?: string; name?: string; username?: string },
+  ) {
+    const { email, password, name, username } = body;
+    if (!email || !password || !name) {
+      throw { httpCode: 400, message: "Todos los campos son requeridos" };
+    }
+    return adminService.createUser({
+      email: String(email),
+      password,
+      name: String(name),
+      username,
+    });
+  }
+
+  /**
+   * @swagger
    * /api/admin/users/{id}/role:
    *   put:
    *     tags: [Admin]
@@ -80,6 +124,57 @@ export class AdminController {
       throw { httpCode: 400, message: "No puedes cambiar tu propio rol" };
     }
     return adminService.setRole(id, body.role);
+  }
+
+  /**
+   * @swagger
+   * /api/admin/users/{id}/access:
+   *   put:
+   *     tags: [Admin]
+   *     summary: Cambiar el nombre de usuario o la contraseña de otra persona (admin)
+   *     description: Al cambiar la contraseña se cierran sus sesiones y se retiran sus conexiones
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             properties:
+   *               username:
+   *                 type: string
+   *               password:
+   *                 type: string
+   *     responses:
+   *       200:
+   *         description: Acceso actualizado
+   *       400:
+   *         description: Datos inválidos
+   *       404:
+   *         description: Usuario no encontrado
+   */
+  @Put("/users/:id/access")
+  async setAccess(
+    @Param("id") id: number,
+    @Body() body: { username?: string | null; password?: string },
+    @Req() req: AuthRequest,
+  ) {
+    // La propia se cambia desde el perfil, que pide la actual.
+    if (id === req.userId && body.password !== undefined) {
+      throw {
+        httpCode: 400,
+        message: "Cambia tu propia contraseña desde tu perfil",
+      };
+    }
+    return adminService.setAccess(id, {
+      username: body.username,
+      password: body.password,
+    });
   }
 
   /**

@@ -89,14 +89,18 @@ describe("Recipe JSON import - ingredient state and conversions", () => {
     expect(importedIngredient.id).toBe(existingIngredient.id);
   });
 
-  it("keeps ingredient imageUrl when exporting and importing recipe JSON", async () => {
+  it.each([
+    ["GLOBAL", "https://example.com/ingredient.jpg"],
+    ["PRIVATE", "https://example.com/ingredient-updated.jpg"],
+  ])("exports the ingredient image and only replaces it on own ingredients (%s)", async (status, expectedImage) => {
     const ingredientName = `Imagen ingrediente ${Date.now()}`;
     const imageUrl = "https://example.com/ingredient.jpg";
     const ingredient = await prisma.ingredient.create({
       data: {
         name: ingredientName,
         unit: "g",
-        status: "GLOBAL",
+        status,
+        createdByUserId: status === "PRIVATE" ? user.id : null,
         imageUrl,
         variants: {
           create: [{ name: "Crudo", isDefault: true, weightFactor: 1 }],
@@ -140,9 +144,7 @@ describe("Recipe JSON import - ingredient state and conversions", () => {
       where: { id: ingredient.id },
     });
 
-    expect(latestIngredient?.imageUrl).toBe(
-      "https://example.com/ingredient-updated.jpg",
-    );
+    expect(latestIngredient?.imageUrl).toBe(expectedImage);
   });
 
   it("does not auto-create an ingredient unless the user explicitly chooses a new one", async () => {

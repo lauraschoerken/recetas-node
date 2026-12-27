@@ -2,6 +2,24 @@ import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 
+const INGREDIENT_FIELDS = [
+  "name",
+  "unit",
+  "imageUrl",
+  "preferredUnit",
+  "defaultLocation",
+];
+const VARIANT_FIELDS = [
+  "name",
+  "isDefault",
+  "calories",
+  "protein",
+  "carbs",
+  "fat",
+  "fiber",
+  "weightFactor",
+];
+
 export class IngredientProposalService {
   async getAll(filters: { status?: string; userId?: number } = {}) {
     return prisma.ingredientProposal.findMany({
@@ -42,6 +60,16 @@ export class IngredientProposalService {
     },
     proposedByUserId: number,
   ) {
+    // Aceptar una propuesta escribe el campo tal cual: solo valen los previstos.
+    const allowed =
+      data.type === "EDIT_FIELD"
+        ? INGREDIENT_FIELDS
+        : data.type === "EDIT_VARIANT"
+          ? VARIANT_FIELDS
+          : null;
+    if (allowed && !allowed.includes(data.fieldName ?? "")) {
+      throw { httpCode: 400, message: "Ese campo no se puede proponer" };
+    }
     return prisma.ingredientProposal.create({
       data: {
         type: data.type,
@@ -95,6 +123,7 @@ export class IngredientProposalService {
     if (
       proposal.type === "EDIT_FIELD" &&
       proposal.fieldName &&
+      INGREDIENT_FIELDS.includes(proposal.fieldName) &&
       proposal.proposedValue != null
     ) {
       await prisma.ingredient.update({
@@ -104,7 +133,8 @@ export class IngredientProposalService {
     } else if (
       proposal.type === "EDIT_VARIANT" &&
       proposal.variantId &&
-      proposal.fieldName
+      proposal.fieldName &&
+      VARIANT_FIELDS.includes(proposal.fieldName)
     ) {
       await prisma.ingredientVariant.update({
         where: { id: proposal.variantId },

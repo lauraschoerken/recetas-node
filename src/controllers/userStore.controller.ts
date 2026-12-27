@@ -187,8 +187,13 @@ export class UserStoreController {
    *         description: Resultado
    */
   @Get("/:id/check-other-users")
-  async checkOtherUsers(@Param("id") id: number) {
-    return userStoreService.getOtherUsersIngredientCount(id);
+  async checkOtherUsers(@Param("id") id: number, @Req() req: AuthRequest) {
+    const householdId = await householdService.getHouseholdId(req.userId!);
+    return userStoreService.getOtherUsersIngredientCount(
+      id,
+      req.userId!,
+      householdId ?? undefined,
+    );
   }
 
   /**

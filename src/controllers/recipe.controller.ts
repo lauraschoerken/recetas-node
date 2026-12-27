@@ -242,7 +242,7 @@ export class RecipeController {
       throw { httpCode: 400, message: "Debe tener ingredientes o componentes" };
     }
 
-    return recipeService.create(body, req.userId!);
+    return recipeService.create(body, req.userId!, req.userRole);
   }
 
   /**

@@ -2,6 +2,7 @@ import "reflect-metadata";
 import express from "express";
 import cors from "cors";
 import { useExpressServer } from "routing-controllers";
+import { setupSwagger } from "./swagger";
 
 import { AuthController } from "./controllers/auth.controller";
 import { RecipeController } from "./controllers/recipe.controller";
@@ -20,6 +21,8 @@ import { TestController } from "./controllers/test.controller";
 import { ProductController } from "./controllers/product.controller";
 import { ProfileController } from "./controllers/profile.controller";
 import { WorkoutController, WorkoutTemplateController } from "./controllers/workout.controller";
+import { AccessKeyController } from "./controllers/accessKey.controller";
+import { AssistantController } from "./controllers/assistant.controller";
 
 export function createApp() {
   const app = express();
@@ -53,6 +56,8 @@ export function createApp() {
   app.use(express.json({ limit: bodyLimit }));
   app.use(express.urlencoded({ limit: bodyLimit, extended: true }));
 
+  setupSwagger(app);
+
   // Determinar qué controladores usar
   const controllers: any[] = [
     AuthController,
@@ -72,6 +77,8 @@ export function createApp() {
     ProfileController,
     WorkoutController,
     WorkoutTemplateController,
+    AccessKeyController,
+    AssistantController,
   ];
 
   // Agregar TestController solo en entorno de test

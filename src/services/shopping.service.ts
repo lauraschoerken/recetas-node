@@ -1932,7 +1932,29 @@ export class ShoppingService {
       throw new Error("Esta comida ya fue consumida");
     }
 
+    const isPercentage = (value: unknown) =>
+      typeof value === "number" && value >= 0 && value <= 100;
+    if (
+      !isPercentage(myPercentage) ||
+      !Array.isArray(householdShares) ||
+      !householdShares.every((share) => isPercentage(share?.percentage))
+    ) {
+      throw new Error("Los porcentajes deben estar entre 0 y 100");
+    }
+
     const sharing = await this.getSharingContext(userId);
+    if (householdShares.length > 0) {
+      const members = sharing.householdId
+        ? await prisma.householdMember.findMany({
+            where: { householdId: sharing.householdId },
+            select: { userId: true },
+          })
+        : [];
+      const memberIds = new Set(members.map((member) => member.userId));
+      if (!householdShares.every((share) => memberIds.has(share.userId))) {
+        throw new Error("Solo puedes repartir con miembros de tu hogar");
+      }
+    }
     const homeWhereBase =
       sharing.shareHome && sharing.householdId
         ? { householdId: sharing.householdId }

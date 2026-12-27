@@ -280,6 +280,7 @@ export class IngredientController {
   @HttpCode(201)
   async createBulk(
     @Body() body: { ingredients: Array<{ name: string; unit?: string }> },
+    @Req() req: AuthRequest,
   ) {
     const { ingredients } = body;
 
@@ -305,7 +306,11 @@ export class IngredientController {
       };
     }
 
-    return ingredientService.createBulk(validIngredients);
+    return ingredientService.createBulk(
+      validIngredients,
+      req.userId!,
+      req.userRole,
+    );
   }
 
   @Post("/import/json")
@@ -429,6 +434,7 @@ export class IngredientController {
       fiber?: number;
       weightFactor?: number;
     },
+    @Req() req: AuthRequest,
   ) {
     const {
       name,
@@ -445,10 +451,11 @@ export class IngredientController {
       throw { httpCode: 400, message: "El nombre de la variante es requerido" };
     }
 
-    const ingredient = await ingredientService.getById(ingredientId);
-    if (!ingredient) {
-      throw { httpCode: 404, message: "Ingrediente no encontrado" };
-    }
+    await ingredientService.assertCanChange(
+      ingredientId,
+      req.userId!,
+      req.userRole,
+    );
 
     return ingredientService.addVariant(ingredientId, {
       name,
@@ -483,7 +490,16 @@ export class IngredientController {
       fiber?: number | null;
       weightFactor?: number;
     },
+    @Req() req: AuthRequest,
   ) {
+    const ingredientId = await ingredientService.getVariantIngredientId(variantId);
+    if (ingredientId) {
+      await ingredientService.assertCanChange(
+        ingredientId,
+        req.userId!,
+        req.userRole,
+      );
+    }
     const variant = await ingredientService.updateVariant(variantId, body);
 
     if (!variant) {
@@ -502,7 +518,19 @@ export class IngredientController {
    */
   @Delete("/variants/:variantId")
   @HttpCode(204)
-  async deleteVariant(@Param("variantId") variantId: number) {
+  async deleteVariant(
+    @Param("variantId") variantId: number,
+    @Req() req: AuthRequest,
+  ) {
+    const ingredientId = await ingredientService.getVariantIngredientId(variantId);
+    if (ingredientId) {
+      await ingredientService.assertCanChange(
+        ingredientId,
+        req.userId!,
+        req.userRole,
+        true,
+      );
+    }
     const deleted = await ingredientService.deleteVariant(variantId);
 
     if (!deleted) {
@@ -565,10 +593,11 @@ export class IngredientController {
       };
     }
 
-    const ingredient = await ingredientService.getById(ingredientId);
-    if (!ingredient) {
-      throw { httpCode: 404, message: "Ingrediente no encontrado" };
-    }
+    await ingredientService.assertCanChange(
+      ingredientId,
+      req.userId!,
+      req.userRole,
+    );
 
     return ingredientService.addConversion(
       ingredientId,
@@ -622,6 +651,7 @@ export class IngredientController {
   async updateConversion(
     @Param("conversionId") conversionId: number,
     @Body() body: { gramsPerUnit: number },
+    @Req() req: AuthRequest,
   ) {
     const { gramsPerUnit } = body;
 
@@ -632,6 +662,14 @@ export class IngredientController {
       };
     }
 
+    const ingredientId = await ingredientService.getConversionIngredientId(conversionId);
+    if (ingredientId) {
+      await ingredientService.assertCanChange(
+        ingredientId,
+        req.userId!,
+        req.userRole,
+      );
+    }
     const conversion = await ingredientService.updateConversion(
       conversionId,
       gramsPerUnit,
@@ -653,7 +691,19 @@ export class IngredientController {
    */
   @Delete("/conversions/:conversionId")
   @HttpCode(204)
-  async deleteConversion(@Param("conversionId") conversionId: number) {
+  async deleteConversion(
+    @Param("conversionId") conversionId: number,
+    @Req() req: AuthRequest,
+  ) {
+    const ingredientId = await ingredientService.getConversionIngredientId(conversionId);
+    if (ingredientId) {
+      await ingredientService.assertCanChange(
+        ingredientId,
+        req.userId!,
+        req.userRole,
+        true,
+      );
+    }
     const deleted = await ingredientService.deleteConversion(conversionId);
 
     if (!deleted) {

@@ -5,6 +5,7 @@ import {
   UpdateHouseholdDto,
 } from "../domain";
 import { emailService } from "./email.service";
+import { findUserByIdentifier } from "../utils/credentials";
 
 const prisma = new PrismaClient();
 
@@ -111,9 +112,8 @@ export const householdService = {
 
   async invite(householdId: number, dto: InviteMemberDto, senderId: number) {
     await this.assertMember(senderId, householdId);
-    const existingUser = await prisma.user.findUnique({
-      where: { email: dto.email },
-    });
+    const email = String(dto.email).trim();
+    const existingUser = await findUserByIdentifier(email);
     if (existingUser) {
       const alreadyMember = await prisma.householdMember.findFirst({
         where: { userId: existingUser.id, householdId },
@@ -124,7 +124,7 @@ export const householdService = {
 
     const pendingInvite = await prisma.householdInvite.findFirst({
       where: {
-        email: dto.email,
+        email: { equals: email, mode: "insensitive" },
         householdId,
         accepted: false,
         expiresAt: { gt: new Date() },
@@ -137,7 +137,7 @@ export const householdService = {
     expiresAt.setDate(expiresAt.getDate() + INVITE_EXPIRY_DAYS);
 
     const invite = await prisma.householdInvite.create({
-      data: { email: dto.email, expiresAt, senderId, householdId },
+      data: { email, expiresAt, senderId, householdId },
     });
 
     // Send invitation email
@@ -150,7 +150,7 @@ export const householdService = {
       select: { name: true },
     });
     await emailService.sendHouseholdInvite({
-      toEmail: dto.email,
+      toEmail: email,
       senderName: sender?.name || "Un usuario",
       householdName: household?.name || "Hogar",
       token: invite.token,
@@ -168,7 +168,7 @@ export const householdService = {
     if (invite.expiresAt < new Date()) throw new Error("Invitación caducada");
 
     const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (!user || user.email !== invite.email)
+    if (!user || user.email.toLowerCase() !== invite.email.toLowerCase())
       throw new Error("Email no coincide con la invitación");
 
     const existing = await prisma.householdMember.findFirst({
@@ -230,7 +230,7 @@ export const householdService = {
   async getPendingInvitesForUser(email: string) {
     return prisma.householdInvite.findMany({
       where: {
-        email,
+        email: { equals: email, mode: "insensitive" },
         accepted: false,
         expiresAt: { gt: new Date() },
       },
@@ -252,6 +252,19 @@ export const householdService = {
     if (!requester) throw new Error("No eres miembro de este hogar");
     if (requester.role !== "ADMIN" && targetUserId !== requesterId) {
       throw new Error("Solo el administrador puede expulsar miembros");
+    }
+
+    const target = await prisma.householdMember.findFirst({
+      where: { userId: targetUserId, householdId },
+    });
+    if (!target) throw new Error("Esa persona no es miembro de este hogar");
+    const others = await prisma.householdMember.count({
+      where: { householdId, userId: { not: targetUserId } },
+    });
+    if (target.role === "ADMIN" && others > 0) {
+      throw new Error(
+        "Antes de salir, pasa el rol de administrador a otro miembro",
+      );
     }
 
     await prisma.householdMember.deleteMany({

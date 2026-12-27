@@ -13,48 +13,56 @@ describe('Auth Controller', () => {
     }
   });
 
-  describe('POST /api/auth/register', () => {
-    it('should register a new user', async () => {
-      const timestamp = Date.now();
+  describe('POST /api/admin/users', () => {
+    let admin: TestUser;
+    const create = (token: string | null, body: object) => {
+      const req = request(app).post('/api/admin/users').send(body);
+      return token ? req.set('Authorization', `Bearer ${token}`) : req;
+    };
+
+    beforeEach(async () => {
+      admin = await createTestUser('jefa', 'ADMIN');
+    });
+
+    afterEach(async () => {
+      await cleanupTestUser(admin.id);
+    });
+
+    it('no hay registro público', async () => {
       const res = await request(app)
         .post('/api/auth/register')
-        .send({
-          email: `newuser${timestamp}@test.com`,
-          password: 'password123',
-          name: 'New User'
-        });
+        .send({ email: 'fuera@test.com', password: '1', name: 'Fuera' });
 
+      expect(res.status).toBe(404);
+    });
+
+    it('solo un administrador crea cuentas, y la persona entra con ella', async () => {
+      const email = `nueva${Date.now()}@test.com`;
+      const body = { email, password: '1', name: 'Nueva' };
+      testUser = await createTestUser('normal');
+      expect((await create(null, body)).status).toBe(401);
+      expect((await create(testUser.token, body)).status).toBe(403);
+      await cleanupTestUser(testUser.id);
+
+      const res = await create(admin.token, body);
       expect(res.status).toBe(201);
-      expect(res.body).toHaveProperty('token');
-      expect(res.body).toHaveProperty('user');
-      expect(res.body.user.email).toBe(`newuser${timestamp}@test.com`);
+      expect(res.body).toMatchObject({ email, name: 'Nueva', role: 'USER' });
+      expect(res.body).not.toHaveProperty('password');
+      testUser = { ...res.body, token: '' };
 
-      // Cleanup
-      testUser = { ...res.body.user, token: res.body.token };
+      const login = await request(app)
+        .post('/api/auth/login')
+        .send({ identifier: email, password: '1' });
+      expect(login.status).toBe(200);
     });
 
-    it('should return 400 if fields are missing', async () => {
-      const res = await request(app)
-        .post('/api/auth/register')
-        .send({
-          email: 'incomplete@test.com'
-        });
+    it('rechaza datos incompletos y correos repetidos en mayúsculas', async () => {
+      testUser = await createTestUser('repetida');
 
-      expect(res.status).toBe(400);
-    });
-
-    it('should return 400 if email already exists', async () => {
-      testUser = await createTestUser('duplicate');
-      
-      const res = await request(app)
-        .post('/api/auth/register')
-        .send({
-          email: testUser.email,
-          password: 'password123',
-          name: 'Duplicate User'
-        });
-
-      expect(res.status).toBe(400);
+      expect((await create(admin.token, { email: 'incompleta@test.com' })).status).toBe(400);
+      expect(
+        (await create(admin.token, { email: testUser.email.toUpperCase(), password: '1', name: 'X' })).status,
+      ).toBe(400);
     });
   });
 

@@ -231,8 +231,14 @@ export const alertService = {
   },
 
   async updateAlert(alertId: number, dto: UpdateAlertDto, userId: number) {
-    const alert = await prisma.stockAlert.findUnique({
-      where: { id: alertId },
+    const scope = await this.getAlertScope(userId);
+    const alert = await prisma.stockAlert.findFirst({
+      where: {
+        id: alertId,
+        ...(scope.useSharedAlerts && scope.householdId
+          ? { householdId: scope.householdId }
+          : { userId }),
+      },
     });
     if (!alert) throw new Error("Alerta no encontrada");
 

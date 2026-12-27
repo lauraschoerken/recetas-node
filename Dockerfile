@@ -8,7 +8,7 @@ RUN apk add --no-cache openssl
 # Copiar manifests e instalar dependencias (incluye generación del cliente Prisma)
 COPY package*.json ./
 COPY prisma ./prisma
-RUN npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 RUN npx prisma generate
 
 # Compilar TypeScript

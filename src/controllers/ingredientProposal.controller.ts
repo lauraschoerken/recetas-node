@@ -50,9 +50,12 @@ export class IngredientProposalController {
    *     summary: Obtener propuesta por ID
    */
   @Get("/:id")
-  async getById(@Param("id") id: number) {
+  async getById(@Param("id") id: number, @Req() req: AuthRequest) {
     const proposal = await ingredientProposalService.getById(id);
-    if (!proposal) throw { httpCode: 404, message: "Propuesta no encontrada" };
+    const visible =
+      req.userRole === "ADMIN" || proposal?.proposedByUserId === req.userId;
+    if (!proposal || !visible)
+      throw { httpCode: 404, message: "Propuesta no encontrada" };
     return proposal;
   }
 
@@ -127,7 +130,8 @@ export class IngredientProposalController {
     @Req() req: AuthRequest,
     @Body() body: { status: "ACCEPTED" | "REJECTED"; adminNote?: string },
   ) {
-    if (!body.status) throw { httpCode: 400, message: "status es requerido" };
+    if (!["ACCEPTED", "REJECTED"].includes(body.status))
+      throw { httpCode: 400, message: "status debe ser ACCEPTED o REJECTED" };
     const result = await ingredientProposalService.review(
       id,
       req.userId!,

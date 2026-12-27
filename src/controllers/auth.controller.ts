@@ -3,69 +3,30 @@ import {
   Post,
   Get,
   Put,
+  Delete,
+  Param,
   Body,
   Req,
   UseBefore,
   HttpCode,
 } from "routing-controllers";
-import { authService } from "../services";
+import { authService, sessionService } from "../services";
 import { authMiddleware, AuthRequest } from "../middlewares";
 import { Request } from "express";
+import { addressAttempts } from "../utils/attemptLimiter";
+import { getClientAddress } from "../utils/clientAddress";
+
+const assertAddressAllowed = (address: string) => {
+  if (addressAttempts.isBlocked(address)) {
+    throw {
+      httpCode: 429,
+      message: "Demasiados intentos. Espera unos minutos y vuelve a probar",
+    };
+  }
+};
 
 @JsonController("/auth")
 export class AuthController {
-  /**
-   * @swagger
-   * /api/auth/register:
-   *   post:
-   *     tags: [Auth]
-   *     summary: Registrar nuevo usuario
-   *     security: []
-   *     requestBody:
-   *       required: true
-   *       content:
-   *         application/json:
-   *           schema:
-   *             type: object
-   *             required: [email, password, name]
-   *             properties:
-   *               email:
-   *                 type: string
-   *                 format: email
-   *                 example: usuario@ejemplo.com
-   *               password:
-   *                 type: string
-   *                 example: "123456"
-   *               name:
-   *                 type: string
-   *                 example: Juan García
-   *     responses:
-   *       201:
-   *         description: Usuario registrado correctamente
-   *       400:
-   *         description: Email ya registrado o datos inválidos
-   */
-  @Post("/register")
-  @HttpCode(201)
-  async register(
-    @Body() body: { email: string; password: string; name: string },
-  ) {
-    const { email, password, name } = body;
-
-    if (!email || !password || !name) {
-      throw { httpCode: 400, message: "Todos los campos son requeridos" };
-    }
-
-    try {
-      return await authService.register({ email, password, name });
-    } catch (error: any) {
-      throw {
-        httpCode: 400,
-        message: error.message || "Error al registrar usuario",
-      };
-    }
-  }
-
   /**
    * @swagger
    * /api/auth/login:
@@ -79,11 +40,11 @@ export class AuthController {
    *         application/json:
    *           schema:
    *             type: object
-   *             required: [email, password]
+   *             required: [identifier, password]
    *             properties:
-   *               email:
+   *               identifier:
    *                 type: string
-   *                 format: email
+   *                 description: Correo o nombre de usuario. También se acepta en `email`
    *                 example: usuario@ejemplo.com
    *               password:
    *                 type: string
@@ -102,22 +63,33 @@ export class AuthController {
    *                   $ref: '#/components/schemas/User'
    *       401:
    *         description: Credenciales inválidas
+   *       429:
+   *         description: Demasiados intentos
    */
   @Post("/login")
-  async login(@Body() body: { email: string; password: string }) {
-    const { email, password } = body;
+  async login(
+    @Body() body: { identifier?: string; email?: string; password: string },
+    @Req() req: Request,
+  ) {
+    const identifier = body.identifier ?? body.email;
 
-    if (!email || !password) {
-      throw { httpCode: 400, message: "Email y contraseña son requeridos" };
+    if (!identifier || !body.password) {
+      throw {
+        httpCode: 400,
+        message: "Escribe tu usuario o email y la contraseña",
+      };
     }
+    const address = getClientAddress(req);
+    assertAddressAllowed(address);
 
     try {
-      return await authService.login({ email, password });
+      return await authService.login(
+        { identifier: String(identifier), password: String(body.password) },
+        req.headers["user-agent"],
+      );
     } catch (error: any) {
-      throw {
-        httpCode: 401,
-        message: error.message || "Credenciales inválidas",
-      };
+      if (error?.httpCode === 401) addressAttempts.register(address);
+      throw error;
     }
   }
 
@@ -173,6 +145,10 @@ export class AuthController {
    *                 type: string
    *                 format: email
    *                 example: nuevo@ejemplo.com
+   *               username:
+   *                 type: string
+   *                 description: Vacío para quitarlo
+   *                 example: juan
    *               imageUrl:
    *                 type: string
    *                 example: https://ejemplo.com/avatar.jpg
@@ -192,17 +168,15 @@ export class AuthController {
   @UseBefore(authMiddleware)
   async updateAccount(
     @Req() req: AuthRequest,
-    @Body() body: { name?: string; email?: string; imageUrl?: string },
+    @Body()
+    body: {
+      name?: string;
+      email?: string;
+      username?: string | null;
+      imageUrl?: string;
+    },
   ) {
-    if (!req.userId) throw { httpCode: 401, message: "No autorizado" };
-    try {
-      return await authService.updateAccount(req.userId, body);
-    } catch (error: any) {
-      throw {
-        httpCode: 400,
-        message: error.message || "Error al actualizar cuenta",
-      };
-    }
+    return authService.updateAccount(req.userId!, body);
   }
 
   /**
@@ -227,9 +201,9 @@ export class AuthController {
    *                 example: "nuevaPass123"
    *     responses:
    *       200:
-   *         description: Contraseña cambiada correctamente
+   *         description: Contraseña cambiada. Se cierran las demás sesiones
    *       400:
-   *         description: Contraseña actual incorrecta o nueva contraseña demasiado corta
+   *         description: Contraseña actual incorrecta o nueva contraseña vacía
    *       401:
    *         description: No autenticado
    */
@@ -243,23 +217,91 @@ export class AuthController {
     if (!body.currentPassword || !body.newPassword) {
       throw { httpCode: 400, message: "Ambas contraseñas son requeridas" };
     }
-    if (body.newPassword.length < 6) {
-      throw {
-        httpCode: 400,
-        message: "La nueva contraseña debe tener al menos 6 caracteres",
-      };
+    return authService.changePassword(
+      req.userId,
+      req.sessionId!,
+      body.currentPassword,
+      body.newPassword,
+    );
+  }
+
+  /**
+   * @swagger
+   * /api/auth/sessions:
+   *   get:
+   *     tags: [Auth]
+   *     summary: Listar mis sesiones abiertas
+   *     responses:
+   *       200:
+   *         description: Sesiones abiertas, con la actual marcada
+   */
+  @Get("/sessions")
+  @UseBefore(authMiddleware)
+  async getSessions(@Req() req: AuthRequest) {
+    return sessionService.list(req.userId!, req.sessionId!);
+  }
+
+  /**
+   * @swagger
+   * /api/auth/sessions:
+   *   delete:
+   *     tags: [Auth]
+   *     summary: Cerrar todas mis sesiones menos la actual
+   *     responses:
+   *       200:
+   *         description: Número de sesiones cerradas
+   */
+  @Delete("/sessions")
+  @UseBefore(authMiddleware)
+  async closeOtherSessions(@Req() req: AuthRequest) {
+    return {
+      closed: await sessionService.closeOthers(req.userId!, req.sessionId!),
+    };
+  }
+
+  /**
+   * @swagger
+   * /api/auth/sessions/{id}:
+   *   delete:
+   *     tags: [Auth]
+   *     summary: Cerrar una de mis sesiones
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: string
+   *     responses:
+   *       204:
+   *         description: Sesión cerrada
+   *       404:
+   *         description: Sesión no encontrada
+   */
+  @Delete("/sessions/:id")
+  @HttpCode(204)
+  @UseBefore(authMiddleware)
+  async closeSession(@Param("id") id: string, @Req() req: AuthRequest) {
+    if (!(await sessionService.close(req.userId!, id))) {
+      throw { httpCode: 404, message: "Sesión no encontrada" };
     }
-    try {
-      return await authService.changePassword(
-        req.userId,
-        body.currentPassword,
-        body.newPassword,
-      );
-    } catch (error: any) {
-      throw {
-        httpCode: 400,
-        message: error.message || "Error al cambiar contraseña",
-      };
-    }
+    return null;
+  }
+
+  /**
+   * @swagger
+   * /api/auth/logout:
+   *   post:
+   *     tags: [Auth]
+   *     summary: Cerrar la sesión actual
+   *     responses:
+   *       204:
+   *         description: Sesión cerrada
+   */
+  @Post("/logout")
+  @HttpCode(204)
+  @UseBefore(authMiddleware)
+  async logout(@Req() req: AuthRequest) {
+    await sessionService.close(req.userId!, req.sessionId!);
+    return null;
   }
 }

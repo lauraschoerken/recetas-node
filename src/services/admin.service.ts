@@ -1,4 +1,12 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import bcrypt from "bcrypt";
+import { CreateUserDto } from "../domain";
+import { accountAttempts } from "../utils/attemptLimiter";
+import {
+  assertIdentifierFree,
+  assertPassword,
+  normalizeUsername,
+} from "../utils/credentials";
 
 const prisma = new PrismaClient();
 
@@ -79,7 +87,8 @@ export class AdminService {
       const rows = await prisma.$queryRaw<{ id: number }[]>(
         Prisma.sql`SELECT id FROM "User"
           WHERE unaccent(lower(name)) LIKE unaccent(lower(${pattern}))
-             OR unaccent(lower(email)) LIKE unaccent(lower(${pattern}))`
+             OR unaccent(lower(email)) LIKE unaccent(lower(${pattern}))
+             OR unaccent(lower(username)) LIKE unaccent(lower(${pattern}))`
       );
       const ids = rows.map((r) => r.id);
       where = { id: { in: ids } };
@@ -92,6 +101,7 @@ export class AdminService {
           id: true,
           name: true,
           email: true,
+          username: true,
           role: true,
           imageUrl: true,
           createdAt: true,
@@ -110,6 +120,86 @@ export class AdminService {
       where: { id: userId },
       data: { role },
       select: { id: true, name: true, email: true, role: true },
+    });
+  }
+
+  /**
+   * Cambia el nombre de usuario o pone una contraseña nueva a otra persona.
+   * La contraseña anterior no se puede ver. Al cambiarla se cierran sus
+   * sesiones y se retiran sus conexiones.
+   */
+  async setAccess(
+    userId: number,
+    data: { username?: string | null; password?: string },
+  ) {
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw { httpCode: 404, message: "Usuario no encontrado" };
+
+    const username =
+      data.username === undefined ? undefined : normalizeUsername(data.username);
+    if (username) {
+      await assertIdentifierFree(
+        username,
+        userId,
+        "Ese nombre de usuario ya está en uso",
+      );
+    }
+    if (data.password !== undefined) assertPassword(data.password);
+
+    const [updated] = await prisma.$transaction([
+      prisma.user.update({
+        where: { id: userId },
+        data: {
+          ...(username !== undefined && { username }),
+          ...(data.password !== undefined && {
+            password: await bcrypt.hash(data.password, 10),
+          }),
+        },
+        select: { id: true, name: true, email: true, username: true, role: true },
+      }),
+      ...(data.password !== undefined
+        ? [
+            prisma.session.deleteMany({ where: { userId } }),
+            prisma.accessKey.deleteMany({ where: { userId } }),
+          ]
+        : []),
+    ]);
+    if (data.password !== undefined) accountAttempts.clear(`user:${userId}`);
+    return updated;
+  }
+
+  /** No hay registro público: las cuentas las crea quien administra. */
+  async createUser(data: CreateUserDto) {
+    assertPassword(data.password);
+    const email = data.email.trim();
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+      throw { httpCode: 400, message: "El email no es válido" };
+    }
+    const username = normalizeUsername(data.username);
+    await assertIdentifierFree(email, null, "El email ya está registrado");
+    if (username) {
+      await assertIdentifierFree(
+        username,
+        null,
+        "Ese nombre de usuario ya está en uso",
+      );
+    }
+    return prisma.user.create({
+      data: {
+        email,
+        username,
+        password: await bcrypt.hash(data.password, 10),
+        name: data.name.trim(),
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        username: true,
+        role: true,
+        imageUrl: true,
+        createdAt: true,
+      },
     });
   }
 

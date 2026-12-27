@@ -68,11 +68,23 @@ El framework `routing-controllers` convierte decoradores como `@Get()`, `@Post()
 
 | Método | Ruta               | Auth | Descripción                      |
 | ------ | ------------------ | ---- | -------------------------------- |
-| POST   | `/register`        | No   | Registrar nuevo usuario          |
-| POST   | `/login`           | No   | Login → JWT                      |
+| POST   | `/login`           | No   | Login con correo o usuario       |
 | GET    | `/me`              | Sí   | Datos del usuario actual         |
 | PUT    | `/account`         | Sí   | Actualizar nombre, email, imagen |
 | POST   | `/change-password` | Sí   | Cambiar contraseña               |
+| GET    | `/sessions`        | Sí   | Ver mis sesiones                 |
+| DELETE | `/sessions`        | Sí   | Cerrar las demás sesiones        |
+| DELETE | `/sessions/:id`    | Sí   | Cerrar una sesión                |
+| POST   | `/logout`          | Sí   | Cerrar la sesión actual          |
+
+### Conexiones con asistentes — `/api/access-keys` y `/api/mcp`
+
+| Método | Ruta               | Auth  | Descripción                                       |
+| ------ | ------------------ | ----- | ------------------------------------------------- |
+| GET    | `/access-keys`     | Sí    | Listar mis claves (sin mostrarlas)                |
+| POST   | `/access-keys`     | Sí    | Crear una clave; solo se muestra en la respuesta  |
+| DELETE | `/access-keys/:id` | Sí    | Quitar una clave                                  |
+| POST   | `/mcp`             | Clave | Buscar, leer, crear y editar recetas (JSON-RPC)   |
 
 ### Recetas — `/api/recipes`
 
@@ -215,6 +227,7 @@ El framework `routing-controllers` convierte decoradores como `@Get()`, `@Post()
 | Método | Ruta                      | Auth  | Descripción                   |
 | ------ | ------------------------- | ----- | ----------------------------- |
 | GET    | `/users`                  | Admin | Listar usuarios               |
+| PUT    | `/users/:id/access`       | Admin | Poner usuario o contraseña    |
 | DELETE | `/users/:id`              | Admin | Eliminar usuario              |
 | GET    | `/stats`                  | Admin | Estadísticas globales         |
 | PUT    | `/ingredients/:id/status` | Admin | Cambiar estado de ingrediente |
@@ -272,11 +285,17 @@ Los DTOs se usan en los controllers con `class-validator` para validación autom
 
 ## Autenticación
 
-1. El usuario hace login → recibe un JWT firmado con `JWT_SECRET`
-2. El JWT contiene `{ userId, role }` con expiración de 7d
+1. El usuario hace login → se crea una fila en `Session` y recibe un JWT firmado con `JWT_SECRET`
+2. El JWT contiene `{ userId, sid }` y dura un año
 3. Cada request protegido debe incluir: `Authorization: Bearer <token>`
-4. El `authMiddleware` verifica el JWT y añade `req.userId` y `req.userRole`
-5. En caso de token inválido → 401
+4. El `authMiddleware` verifica el JWT y que la sesión siga abierta, y añade `req.userId`, `req.userRole` y `req.sessionId`
+5. Token inválido, o sesión cerrada o caducada → 401
+
+### Quién puede cambiar qué
+
+- Lo privado (ingredientes, recetas, tiendas, alertas) solo lo cambia su dueño o un admin.
+- Los ingredientes públicos los puede completar cualquiera, pero solo un admin borra de ellos.
+- Un ingrediente nuevo escrito al crear una receta es privado hasta que la receta se publica.
 
 El `authMiddleware` se aplica a nivel de controller con `@UseBefore(authMiddleware)`.
 
@@ -308,7 +327,7 @@ Fichero: `recetas-node/.env` (no incluido en git)
 | Variable               | Descripción                       | Valor ejemplo                                      |
 | ---------------------- | --------------------------------- | -------------------------------------------------- |
 | `DATABASE_URL`         | Conexión PostgreSQL               | `postgresql://user:pass@localhost:5432/recipes_db` |
-| `JWT_SECRET`           | Clave secreta para firmar JWT     | `cambiar-en-produccion`                            |
+| `JWT_SECRET`           | Clave secreta para firmar JWT     | obligatoria, sin valor por defecto                 |
 | `PORT`                 | Puerto del servidor               | `3001`                                             |
 | `JSON_BODY_LIMIT`      | Límite de payload JSON            | `10mb`                                             |
 | `CORS_ALLOWED_ORIGINS` | Orígenes CORS permitidos (comas)  | `http://localhost:3000`                            |

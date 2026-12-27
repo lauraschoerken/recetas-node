@@ -11,6 +11,7 @@ datasource db {
 model User {
   id             Int        @id @default(autoincrement())
   email          String     @unique
+  username       String?    // Único sin distinguir mayúsculas (índice en la migración)
   password       String
   name           String
   imageUrl       String?
@@ -70,6 +71,35 @@ model User {
   reviewedProductProposals  ProductProposal[]                 @relation("ProductProposalReviewer")
   hiddenProducts            ProductUserHide[]
   hiddenRecipes             RecipeUserHide[]
+  // Acceso
+  sessions                  Session[]
+  accessKeys                AccessKey[]
+}
+
+model Session {
+  id         String   @id @default(uuid())
+  userId     Int
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  expiresAt  DateTime
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// Clave personal para conectar un asistente. Solo se guarda su huella.
+model AccessKey {
+  id         Int       @id @default(autoincrement())
+  userId     Int
+  name       String
+  keyHash    String    @unique
+  canWrite   Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
 
 model Workout {

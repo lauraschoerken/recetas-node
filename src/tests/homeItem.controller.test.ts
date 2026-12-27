@@ -1,8 +1,10 @@
 import request from 'supertest';
+import { PrismaClient } from '@prisma/client';
 import { createApp } from '../app';
 import { createTestUser, cleanupTestUser, createTestIngredient, cleanupTestIngredient, TestUser } from './helpers';
 
 const app = createApp();
+const prisma = new PrismaClient();
 
 describe('HomeItem Controller', () => {
   let testUser: TestUser;
@@ -55,6 +57,8 @@ describe('HomeItem Controller', () => {
 
   describe('POST /api/home', () => {
     it('should create a new home item', async () => {
+      // Sin nada previo: lo que ya hubiera en ese sitio se suma
+      await prisma.homeItem.deleteMany({ where: { userId: testUser.id, ingredientId } });
       const res = await request(app)
         .post('/api/home')
         .set('Authorization', `Bearer ${testUser.token}`)

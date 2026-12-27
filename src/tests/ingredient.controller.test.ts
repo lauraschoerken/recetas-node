@@ -127,7 +127,7 @@ describe("Ingredient Controller", () => {
         });
 
       expect(res.status).toBe(201);
-      expect(res.body.name).toBe(`test ingredient ${timestamp}`);
+      expect(res.body.name).toBe(`Test ingredient ${timestamp}`);
       expect(res.body.unit).toBe("g");
       expect(res.body.createdAt).toBeDefined();
       expect(new Date(res.body.createdAt).getTime()).toBeGreaterThanOrEqual(
@@ -264,11 +264,11 @@ describe("Ingredient Controller", () => {
       const res = await request(app)
         .put(`/api/ingredients/${ingredientId}`)
         .set("Authorization", `Bearer ${testUser.token}`)
-        .send({ calories: 200, protein: 15 });
+        .send({ defaultLocation: "nevera", preferredUnit: "kg" });
 
       expect(res.status).toBe(200);
-      expect(res.body.calories).toBe(200);
-      expect(res.body.protein).toBe(15);
+      expect(res.body.defaultLocation).toBe("nevera");
+      expect(res.body.preferredUnit).toBe("kg");
     });
   });
 

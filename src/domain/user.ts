@@ -9,18 +9,21 @@ export interface User {
 
 export interface CreateUserDto {
   email: string;
+  username?: string | null;
   password: string;
   name: string;
 }
 
 export interface LoginDto {
-  email: string;
+  /** Correo o nombre de usuario. */
+  identifier: string;
   password: string;
 }
 
 export interface UserResponse {
   id: number;
   email: string;
+  username?: string;
   name: string;
   imageUrl?: string;
   role?: string;

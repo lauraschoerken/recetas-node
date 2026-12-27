@@ -1,24 +1,66 @@
-name: Build & Push API Image
+name: Test & Publish API Image
 
+# Se prueba en cada cambio. Solo master publica imagen y versión.
 on:
   push:
-    branches: [develop]
+    branches: [develop, master]
+  pull_request:
   workflow_dispatch:
 
 env:
   IMAGE: ghcr.io/lauraschoerken/recetas-api
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Build & push recetas-api
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: pruebas
+          POSTGRES_PASSWORD: pruebas
+          POSTGRES_DB: recipes_db_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U pruebas"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://pruebas:pruebas@localhost:5432/recipes_db_test
+      JWT_SECRET: solo-para-las-pruebas-automaticas
+      ALLOW_TEST_ENDPOINTS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx prisma generate
+      - run: npm run build
+      - run: npm test
+
+  publish:
+    name: Publish recetas-api
+    needs: test
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: echo "value=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -34,4 +76,16 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.version.outputs.value }}
             ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Tag version
+        env:
+          TAG: v${{ steps.version.outputs.value }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "$TAG ya existe"
+          else
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi

@@ -1,6 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
-import jwt from 'jsonwebtoken';
+import { sessionService } from '../services/session.service';
 import { cleanUserData, cleanOrphanIngredients } from './setup';
 
 const prisma = new PrismaClient();
@@ -16,7 +16,10 @@ export interface TestUser {
 const createdUserIds: Set<number> = new Set();
 const createdIngredientIds: Set<number> = new Set();
 
-export async function createTestUser(suffix: string = ''): Promise<TestUser> {
+export async function createTestUser(
+  suffix: string = '',
+  role: 'USER' | 'ADMIN' = 'USER'
+): Promise<TestUser> {
   const timestamp = Date.now();
   const random = Math.random().toString(36).substring(7);
   const email = `test_${suffix}_${timestamp}_${random}@test.com`;
@@ -27,18 +30,15 @@ export async function createTestUser(suffix: string = ''): Promise<TestUser> {
     data: {
       email,
       password: hashedPassword,
-      name: `Test User ${suffix}`
+      name: `Test User ${suffix}`,
+      role
     }
   });
 
   // Registrar para limpieza automática
   createdUserIds.add(user.id);
 
-  const token = jwt.sign(
-    { userId: user.id },
-    process.env.JWT_SECRET || 'test-secret',
-    { expiresIn: '1h' }
-  );
+  const token = await sessionService.open(user.id, 'pruebas');
 
   return {
     id: user.id,

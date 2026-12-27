@@ -85,6 +85,42 @@ export class HouseholdController {
 
   /**
    * @swagger
+   * /api/household/planning-scope:
+   *   put:
+   *     tags: [Hogar]
+   *     summary: Configurar ámbito de alertas de planificación
+   *     description: Determina si las alertas de stock se basan solo en tu planificación o en la de todos los miembros
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [scope]
+   *             properties:
+   *               scope:
+   *                 type: string
+   *                 enum: [own, all]
+   *                 example: own
+   *     responses:
+   *       200:
+   *         description: Configuración guardada
+   *       400:
+   *         description: Scope inválido
+   */
+  @Put("/planning-scope")
+  async updatePlanningScope(
+    @Body() body: { scope: "own" | "all" },
+    @Req() req: AuthRequest,
+  ) {
+    if (!body.scope || !["own", "all"].includes(body.scope)) {
+      throw { httpCode: 400, message: 'Scope debe ser "own" o "all"' };
+    }
+    return householdService.updatePlanningAlertScope(req.userId!, body.scope);
+  }
+
+  /**
+   * @swagger
    * /api/household/{id}:
    *   put:
    *     tags: [Hogar]
@@ -484,41 +520,5 @@ export class HouseholdController {
     } catch (e: any) {
       throw { httpCode: 400, message: e.message };
     }
-  }
-
-  /**
-   * @swagger
-   * /api/household/planning-scope:
-   *   put:
-   *     tags: [Hogar]
-   *     summary: Configurar ámbito de alertas de planificación
-   *     description: Determina si las alertas de stock se basan solo en tu planificación o en la de todos los miembros
-   *     requestBody:
-   *       required: true
-   *       content:
-   *         application/json:
-   *           schema:
-   *             type: object
-   *             required: [scope]
-   *             properties:
-   *               scope:
-   *                 type: string
-   *                 enum: [own, all]
-   *                 example: own
-   *     responses:
-   *       200:
-   *         description: Configuración guardada
-   *       400:
-   *         description: Scope inválido
-   */
-  @Put("/planning-scope")
-  async updatePlanningScope(
-    @Body() body: { scope: "own" | "all" },
-    @Req() req: AuthRequest,
-  ) {
-    if (!body.scope || !["own", "all"].includes(body.scope)) {
-      throw { httpCode: 400, message: 'Scope debe ser "own" o "all"' };
-    }
-    return householdService.updatePlanningAlertScope(req.userId!, body.scope);
   }
 }

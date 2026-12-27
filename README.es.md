@@ -33,7 +33,7 @@ Copia `.env.example` como `.env` y sustituye sus valores de ejemplo. No subas `.
 | Variable | Obligatoria | Finalidad |
 | --- | --- | --- |
 | `DATABASE_URL` | Sí | Conexión PostgreSQL utilizada por Prisma. Las bases de desarrollo y tests deben ser distintas. |
-| `JWT_SECRET` | Sí | Secreto privado y de alta entropía utilizado para firmar tokens de autenticación. |
+| `JWT_SECRET` | Sí | Secreto privado y de alta entropía utilizado para firmar las sesiones. Sin él la API no arranca. |
 | `PORT` | No | Puerto HTTP; por defecto `3001`. |
 | `CORS_ALLOWED_ORIGINS` | Despliegue | Orígenes de navegador permitidos por CORS, separados por comas. Si se omite se usan orígenes locales de respaldo. |
 | `JSON_BODY_LIMIT` | No | Límite de JSON/importaciones de Express; por defecto `10mb`. |
@@ -41,9 +41,25 @@ Copia `.env.example` como `.env` y sustituye sus valores de ejemplo. No subas `.
 | `SMTP_HOST`, `SMTP_PORT` | Correo | Servidor SMTP; el host y puerto predeterminados son `smtp.gmail.com:587`. |
 | `SMTP_USER`, `SMTP_PASS` | Correo | Credenciales SMTP. Si faltan, se omite el envío de invitaciones. |
 | `SMTP_FROM` | No | Remitente; usa `SMTP_USER` y después `noreply@recetas.app` como alternativas. |
-| `ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD` | Bootstrap | Credenciales utilizadas por el bootstrap administrativo. Define valores seguros antes de ejecutar fuera de un entorno local aislado. |
+| `ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD` | Bootstrap | Crean la primera cuenta de administración. Sin correo y contraseña no se crea ninguna: no hay credenciales por defecto. |
 | `NODE_ENV` | Tests/despliegue | Modo de ejecución. Jest lo establece como `test`. |
 | `ALLOW_TEST_ENDPOINTS` | Solo tests | Habilita endpoints destructivos de limpieza cuando vale `true`. Nunca lo habilites en producción. |
+
+## Acceso y sesiones
+
+- Se entra con el correo o con el nombre de usuario, sin distinguir mayúsculas. El nombre de usuario es opcional y se pone en el perfil.
+- La contraseña puede tener cualquier longitud a partir de un carácter. Diez fallos seguidos bloquean la cuenta unos minutos.
+- Cada inicio abre una sesión de un año que se puede ver y cerrar desde el perfil. Cambiar la contraseña cierra las demás.
+- Un admin puede poner una contraseña nueva a otra persona, pero nunca ver la anterior.
+
+## Conectar un asistente
+
+Cada persona puede crear en su perfil una clave para que su asistente lea sus recetas o, si lo permite, cree y edite las suyas. La clave se muestra una sola vez y se puede quitar cuando se quiera. No da acceso a la cuenta, no borra recetas y no hereda permisos de admin.
+
+- Dirección: `https://<tu-servidor>/api/mcp` (protocolo MCP sobre HTTP).
+- Cabecera: `Authorization: Bearer ma_…`.
+
+Funciona con programas que permitan indicar esa cabecera.
 
 ## Build y ejecución
 
@@ -52,7 +68,7 @@ npm run build
 npm start
 ```
 
-`npm start` ejecuta `dist/index.js`. El workflow de Docker construye y publica una imagen cuando se actualiza `develop`; eso no demuestra ni realiza por sí solo un despliegue de producción.
+`npm start` ejecuta `dist/index.js`. El workflow prueba cada cambio en `develop`, `master` y los pull requests. Solo `master` publica: la imagen `latest`, la de la versión de `package.json` y su etiqueta `vX.Y.Z`. Publicar no despliega nada por sí solo.
 
 ## Tests
 
@@ -71,10 +87,6 @@ npm run test:coverage
 ```
 
 **Comportamiento destructivo:** la preparación global de Jest ejecuta primero `prisma migrate deploy`. Si falla, ejecuta `prisma db push --force-reset --accept-data-loss` contra la `DATABASE_URL` cargada desde `.env.test`. El script `npm run test:db:setup` también reinicia forzosamente una base local fijada en el comando. Nunca ejecutes estos comandos con la URL de una base de producción, compartida o valiosa.
-
-### Estado de la verificación
-
-El 6 de noviembre de 2026 una copia sin dependencias completó `npm ci` y `npm run build`. El comando de tests se intentó únicamente con el destino configurado `recipes_db_test`, pero PostgreSQL no estaba disponible en el puerto `5432`; no se ejecutó ningún caso de prueba ni se utilizó otra base de datos.
 
 ## Entornos local, de tests y desplegado
 

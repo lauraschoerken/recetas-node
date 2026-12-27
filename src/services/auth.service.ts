@@ -1,135 +1,137 @@
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, User } from "@prisma/client";
 import bcrypt from "bcrypt";
-import jwt from "jsonwebtoken";
-import { CreateUserDto, LoginDto, AuthResponse, UserResponse } from "../domain";
+import { LoginDto, AuthResponse, UserResponse } from "../domain";
+import { accountAttempts } from "../utils/attemptLimiter";
+import {
+  assertIdentifierFree,
+  assertPassword,
+  findUserByIdentifier,
+  normalizeUsername,
+} from "../utils/credentials";
+import { sessionService } from "./session.service";
 
 const prisma = new PrismaClient();
 
+const INVALID_CREDENTIALS = {
+  httpCode: 401,
+  message: "Credenciales inválidas",
+};
+const TOO_MANY_ATTEMPTS = {
+  httpCode: 429,
+  message: "Demasiados intentos. Espera unos minutos y vuelve a probar",
+};
+// Se compara también cuando la cuenta no existe, para tardar lo mismo.
+const UNKNOWN_USER_HASH = bcrypt.hashSync("cuenta-inexistente", 10);
+
+const toUserResponse = (user: User): UserResponse => ({
+  id: user.id,
+  email: user.email,
+  username: user.username || undefined,
+  name: user.name,
+  imageUrl: user.imageUrl || undefined,
+  role: user.role,
+});
+
 export class AuthService {
-  async register(data: CreateUserDto): Promise<AuthResponse> {
-    const existingUser = await prisma.user.findUnique({
-      where: { email: data.email },
-    });
+  async login(data: LoginDto, userAgent?: string): Promise<AuthResponse> {
+    const user = await findUserByIdentifier(data.identifier);
+    const attemptKey = user
+      ? `user:${user.id}`
+      : `name:${data.identifier.trim().toLowerCase()}`;
+    if (accountAttempts.isBlocked(attemptKey)) throw TOO_MANY_ATTEMPTS;
 
-    if (existingUser) {
-      throw new Error("El email ya está registrado");
+    const validPassword = await bcrypt.compare(
+      data.password,
+      user?.password ?? UNKNOWN_USER_HASH,
+    );
+    if (!user || !validPassword) {
+      accountAttempts.register(attemptKey);
+      throw INVALID_CREDENTIALS;
     }
 
-    const hashedPassword = await bcrypt.hash(data.password, 10);
-
-    const user = await prisma.user.create({
-      data: {
-        email: data.email,
-        password: hashedPassword,
-        name: data.name,
-      },
-    });
-
-    const token = this.generateToken(user.id, user.role);
-    const userResponse: UserResponse = {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
+    accountAttempts.clear(attemptKey);
+    return {
+      user: toUserResponse(user),
+      token: await sessionService.open(user.id, userAgent),
     };
-
-    return { user: userResponse, token };
-  }
-
-  async login(data: LoginDto): Promise<AuthResponse> {
-    const user = await prisma.user.findUnique({
-      where: { email: data.email },
-    });
-
-    if (!user) {
-      throw new Error("Credenciales inválidas");
-    }
-
-    const validPassword = await bcrypt.compare(data.password, user.password);
-
-    if (!validPassword) {
-      throw new Error("Credenciales inválidas");
-    }
-
-    const token = this.generateToken(user.id, user.role);
-    const userResponse: UserResponse = {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      imageUrl: user.imageUrl || undefined,
-      role: user.role,
-    };
-
-    return { user: userResponse, token };
   }
 
   async getUserById(id: number): Promise<UserResponse | null> {
-    const user = await prisma.user.findUnique({
-      where: { id },
-    });
-
-    if (!user) return null;
-
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      imageUrl: user.imageUrl || undefined,
-      role: user.role,
-    };
+    const user = await prisma.user.findUnique({ where: { id } });
+    return user ? toUserResponse(user) : null;
   }
 
   async updateAccount(
     userId: number,
-    data: { name?: string; email?: string; imageUrl?: string },
-  ) {
-    if (data.email) {
-      const existing = await prisma.user.findFirst({
-        where: { email: data.email, NOT: { id: userId } },
-      });
-      if (existing) throw new Error("El email ya está en uso");
+    data: {
+      name?: string;
+      email?: string;
+      username?: string | null;
+      imageUrl?: string;
+    },
+  ): Promise<UserResponse> {
+    const current = await prisma.user.findUnique({ where: { id: userId } });
+    if (!current) throw { httpCode: 404, message: "Usuario no encontrado" };
+
+    // Solo se valida lo que cambia, para no bloquear cuentas antiguas.
+    const email = data.email?.trim();
+    if (email !== undefined && email !== current.email) {
+      if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+        throw { httpCode: 400, message: "El email no es válido" };
+      }
+      await assertIdentifierFree(email, userId, "El email ya está en uso");
     }
+    const username =
+      data.username === undefined ? undefined : normalizeUsername(data.username);
+    if (username) {
+      await assertIdentifierFree(
+        username,
+        userId,
+        "Ese nombre de usuario ya está en uso",
+      );
+    }
+
     const user = await prisma.user.update({
       where: { id: userId },
       data: {
         ...(data.name !== undefined && { name: data.name }),
-        ...(data.email !== undefined && { email: data.email }),
+        ...(email !== undefined && { email }),
+        ...(username !== undefined && { username }),
         ...(data.imageUrl !== undefined && { imageUrl: data.imageUrl || null }),
       },
     });
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      imageUrl: user.imageUrl || undefined,
-    };
+    return toUserResponse(user);
   }
 
+  /** Cambia la contraseña propia y cierra las demás sesiones. */
   async changePassword(
     userId: number,
+    sessionId: string,
     currentPassword: string,
     newPassword: string,
   ) {
+    assertPassword(newPassword);
     const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (!user) throw new Error("Usuario no encontrado");
+    if (!user) throw { httpCode: 404, message: "Usuario no encontrado" };
 
-    const valid = await bcrypt.compare(currentPassword, user.password);
-    if (!valid) throw new Error("Contraseña actual incorrecta");
+    const attemptKey = `user:${user.id}`;
+    if (accountAttempts.isBlocked(attemptKey)) throw TOO_MANY_ATTEMPTS;
+    if (!(await bcrypt.compare(currentPassword, user.password))) {
+      accountAttempts.register(attemptKey);
+      throw { httpCode: 400, message: "Contraseña actual incorrecta" };
+    }
+    accountAttempts.clear(attemptKey);
 
-    const hashed = await bcrypt.hash(newPassword, 10);
-    await prisma.user.update({
-      where: { id: userId },
-      data: { password: hashed },
-    });
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: userId },
+        data: { password: await bcrypt.hash(newPassword, 10) },
+      }),
+      prisma.session.deleteMany({
+        where: { userId, id: { not: sessionId } },
+      }),
+    ]);
     return { success: true };
-  }
-
-  private generateToken(userId: number, role: string): string {
-    return jwt.sign(
-      { userId, role },
-      process.env.JWT_SECRET || "default-secret",
-      { expiresIn: "7d" },
-    );
   }
 }
 
