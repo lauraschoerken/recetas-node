@@ -1,5 +1,18 @@
 import { PrismaClient } from '@prisma/client';
 
+// Cada servicio crea su cliente. En las pruebas comparten uno por archivo, que se
+// cierra al acabar: si no, las conexiones se acumulan hasta agotar la base de datos.
+jest.mock('@prisma/client', () => {
+  const actual = jest.requireActual('@prisma/client');
+  let shared: unknown;
+  return {
+    ...actual,
+    PrismaClient: function () {
+      return (shared ??= new actual.PrismaClient());
+    },
+  };
+});
+
 const prisma = new PrismaClient();
 
 beforeAll(async () => {
