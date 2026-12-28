@@ -61,6 +61,10 @@ Cada persona puede crear en su perfil una clave para que su asistente lea sus re
 
 Funciona con programas que permitan indicar esa cabecera.
 
+## Conectar con Household
+
+Pon en `HOUSEHOLD_REDIRECT_URIS` la dirección de vuelta exacta que indica Household; si está vacía, la conexión está desactivada. Cada persona acepta el enlace desde su cuenta y puede quitarlo en su perfil. Household solo lee el nombre de la cuenta, las comidas de un día y cuántas cosas faltan por comprar.
+
 ## Build y ejecución
 
 ```bash

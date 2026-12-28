@@ -74,6 +74,7 @@ model User {
   // Acceso
   sessions                  Session[]
   accessKeys                AccessKey[]
+  panelLinks                PanelLink[]
 }
 
 model Session {
@@ -98,6 +99,23 @@ model AccessKey {
   createdAt  DateTime  @default(now())
   lastUsedAt DateTime?
   user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// Enlace con el panel Household. Solo guarda la huella del código y de la clave.
+model PanelLink {
+  id            String    @id @default(uuid())
+  userId        Int
+  scopes        String
+  codeHash      String?   @unique
+  codeChallenge String?
+  redirectUri   String?
+  codeExpiresAt DateTime?
+  refreshHash   String?   @unique
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime?
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
 }

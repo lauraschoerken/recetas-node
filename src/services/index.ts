@@ -16,3 +16,4 @@ export { workoutService } from "./workout.service";
 export { sessionService } from "./session.service";
 export { accessKeyService } from "./accessKey.service";
 export { assistantService } from "./assistant.service";
+export { panelLinkService } from "./panelLink.service";

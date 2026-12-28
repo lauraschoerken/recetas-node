@@ -23,6 +23,7 @@ import { ProfileController } from "./controllers/profile.controller";
 import { WorkoutController, WorkoutTemplateController } from "./controllers/workout.controller";
 import { AccessKeyController } from "./controllers/accessKey.controller";
 import { AssistantController } from "./controllers/assistant.controller";
+import { PanelLinkController } from "./controllers/panelLink.controller";
 
 export function createApp() {
   const app = express();
@@ -79,6 +80,7 @@ export function createApp() {
     WorkoutTemplateController,
     AccessKeyController,
     AssistantController,
+    PanelLinkController,
   ];
 
   // Agregar TestController solo en entorno de test

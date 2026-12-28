@@ -61,6 +61,10 @@ Each person can create a key in their profile so their own assistant can read th
 
 It works with programs that let you set that header.
 
+## Connect to Household
+
+Set `HOUSEHOLD_REDIRECT_URIS` to the exact callback address shown by Household; while it is empty the link is off. Each person approves the link from their own account and can remove it in their profile. Household only reads the account name, the meals planned for a day and how many things are left to buy.
+
 ## Build and run
 
 ```bash
