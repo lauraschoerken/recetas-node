@@ -31,7 +31,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql://pruebas:pruebas@localhost:5432/recipes_db_test
+      DATABASE_URL: postgresql://pruebas:pruebas@localhost:5432/recipes_db_test?connection_limit=3
       JWT_SECRET: solo-para-las-pruebas-automaticas
       ALLOW_TEST_ENDPOINTS: "true"
     steps:
