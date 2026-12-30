@@ -452,7 +452,7 @@ export class IngredientService {
     });
   }
 
-  async search(query: string, userId?: number): Promise<Ingredient[]> {
+  async search(query: string, userId?: number, limit = 10): Promise<Ingredient[]> {
     const trimmedQuery = query.trim();
     if (!trimmedQuery) return [];
     const pattern = `%${trimmedQuery}%`;
@@ -487,7 +487,7 @@ export class IngredientService {
         (ingredient): ingredient is (typeof visibleResults)[number] =>
           Boolean(ingredient),
       )
-      .slice(0, 10);
+      .slice(0, Math.min(Math.max(Math.trunc(limit) || 10, 1), 100));
     if (userId && results.length > 0) {
       return this.applyUserOverrides(
         results as unknown as Ingredient[],

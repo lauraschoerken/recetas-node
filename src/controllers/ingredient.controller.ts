@@ -148,11 +148,15 @@ export class IngredientController {
    *     summary: Buscar ingredientes por nombre
    */
   @Get("/search")
-  async search(@QueryParam("q") query: string, @Req() req: AuthRequest) {
+  async search(
+    @QueryParam("q") query: string,
+    @Req() req: AuthRequest,
+    @QueryParam("limit") limit?: number,
+  ) {
     if (!query) {
       throw { httpCode: 400, message: "Parámetro de búsqueda requerido" };
     }
-    return ingredientService.search(query, req.userId);
+    return ingredientService.search(query, req.userId, limit);
   }
 
   /**

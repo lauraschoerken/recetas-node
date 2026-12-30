@@ -2109,10 +2109,10 @@ export class RecipeService {
     return undefined;
   }
 
-  private rankIngredientCandidates(
-    candidates: Array<{ id: number; name: string }>,
+  private rankIngredientCandidates<T extends { id: number; name: string }>(
+    candidates: T[],
     query: string,
-  ): Array<{ id: number; name: string }> {
+  ): T[] {
     const normalizedQuery = this.normalizeIngredientSearchText(query);
     const queryTokens = this.getIngredientSearchTokens(query);
     const tokenMatches = (left: string, right: string) => {
@@ -2191,11 +2191,11 @@ export class RecipeService {
     return [...new Set(tokens)];
   }
 
-  private recommendIngredientCandidates(
-    visibleIngredients: Array<{ id: number; name: string }>,
+  private recommendIngredientCandidates<T extends { id: number; name: string }>(
+    visibleIngredients: T[],
     queryNames: string[],
     primaryQuery: string,
-  ): Array<{ id: number; name: string }> {
+  ): T[] {
     const tokens = [
       ...new Set(
         queryNames.flatMap((queryName) =>
@@ -3173,7 +3173,14 @@ export class RecipeService {
     const seenConflictValues = new Set<string>();
     const visibleIngredients = await prisma.ingredient.findMany({
       where: { OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] },
-      select: { id: true, name: true },
+      select: {
+        id: true,
+        name: true,
+        unit: true,
+        status: true,
+        imageUrl: true,
+        variants: { select: { name: true, isDefault: true, calories: true } },
+      },
     });
 
     for (const recipe of recipes) {
