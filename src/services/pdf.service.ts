@@ -161,7 +161,9 @@ function mdToHtml(md: string): string {
 
   const inline = (value: string) =>
     escapeHtml(value)
-      .replace(/\[(.+?)\]\((.+?)\)/g, '<a href="$2">$1</a>')
+      .replace(/\[(.+?)\]\((.+?)\)/g, (_match, text: string, href: string) =>
+        /^(https?:|mailto:)/i.test(href) ? `<a href="${href}">${text}</a>` : text,
+      )
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/__([^_]+)__/g, "<strong>$1</strong>")
       .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, "<em>$1</em>")
@@ -1933,7 +1935,7 @@ export const pdfService = {
     const ingredientsList = recipe.ingredients
       .map(
         (ri: any) =>
-          `<li>${ri.quantity} ${ri.unit || ri.ingredient.unit} — ${ri.ingredient.name}${ri.variant && !ri.variant.isDefault ? ` (${ri.variant.name})` : ""}</li>`,
+          `<li>${ri.quantity} ${escapeHtml(ri.unit || ri.ingredient.unit || "")} — ${escapeHtml(ri.ingredient.name)}${ri.variant && !ri.variant.isDefault ? ` (${escapeHtml(ri.variant.name)})` : ""}</li>`,
       )
       .join("");
 
@@ -1941,12 +1943,12 @@ export const pdfService = {
       .map(
         (comp: any) => `
       <div class="component">
-        <h3>${comp.name}${comp.isOptional ? ' <span class="optional">(Opcional)</span>' : ""}</h3>
+        <h3>${escapeHtml(comp.name)}${comp.isOptional ? ' <span class="optional">(Opcional)</span>' : ""}</h3>
         <ul>${comp.options
           .map(
             (opt: any) => `
           <li${opt.isDefault ? ' class="default"' : ""}>
-            ${opt.name}${opt.quantity ? ` — ${opt.quantity} ${opt.unit}` : ""}
+            ${escapeHtml(opt.name || "")}${opt.quantity ? ` — ${opt.quantity} ${escapeHtml(opt.unit || "")}` : ""}
             ${opt.isDefault ? " ★" : ""}
           </li>`,
           )
@@ -2003,14 +2005,14 @@ export const pdfService = {
 <body>
   <div class="app-meta" data-app="recetas-app" data-version="1.0" data-recipe-id="${recipe.id}"></div>
   <div class="header">
-    <h1>${recipe.title}</h1>
+    <h1>${escapeHtml(recipe.title)}</h1>
     <div class="meta">
-      ${recipe.servings} porciones · Por ${recipe.user?.name || "Anónimo"}
+      ${recipe.servings} porciones · Por ${escapeHtml(recipe.user?.name || "Anónimo")}
       ${recipe.isPublic ? " · Pública" : " · Privada"}
     </div>
   </div>
 
-  ${recipe.imageUrl ? `<div class="recipe-image"><img src="${recipe.imageUrl}" alt="${recipe.title}"></div>` : ""}
+  ${recipe.imageUrl ? `<div class="recipe-image"><img src="${escapeHtml(recipe.imageUrl)}" alt="${escapeHtml(recipe.title)}"></div>` : ""}
   ${recipe.description ? `<div class="description">${mdToHtml(recipe.description)}</div>` : ""}
 
   ${
