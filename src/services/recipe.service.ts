@@ -2556,19 +2556,20 @@ export class RecipeService {
     ] as const;
     for (const variant of variants) {
       const variantName = this.normalizeIngredientName(variant?.name);
-      const hasCompleteNutrition = nutritionFields.every((field) => {
+      // null es "no lo sé" y se admite; un campo que falta sigue siendo un error.
+      const hasValidNutrition = nutritionFields.every((field) => {
         const value = variant?.[field];
-        return typeof value === "number" && Number.isFinite(value) && value >= 0;
+        return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
       });
       if (
         !variantName ||
         typeof variant?.weightFactor !== "number" ||
         !Number.isFinite(variant.weightFactor) ||
         variant.weightFactor <= 0 ||
-        !hasCompleteNutrition
+        !hasValidNutrition
       ) {
         throw new Error(
-          `No se puede crear "${name}": cada variante debe incluir nombre, weightFactor y calories, protein, carbs, fat y fiber numéricos.`,
+          `No se puede crear "${name}": cada variante debe incluir nombre, weightFactor y calories, protein, carbs, fat y fiber (número o null).`,
         );
       }
     }

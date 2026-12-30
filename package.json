@@ -1,6 +1,6 @@
 {
   "name": "recipe-api",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "API REST para gestión de recetas",
   "license": "MIT",
   "main": "dist/index.js",
