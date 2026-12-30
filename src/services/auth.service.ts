@@ -9,6 +9,7 @@ import {
   normalizeUsername,
 } from "../utils/credentials";
 import { sessionService } from "./session.service";
+import { mediaService } from "./media.service";
 
 const prisma = new PrismaClient();
 
@@ -91,13 +92,15 @@ export class AuthService {
       );
     }
 
+    const imageUrl = await mediaService.localizeOrKeep(data.imageUrl, "users", data.name ?? current.name);
+
     const user = await prisma.user.update({
       where: { id: userId },
       data: {
         ...(data.name !== undefined && { name: data.name }),
         ...(email !== undefined && { email }),
         ...(username !== undefined && { username }),
-        ...(data.imageUrl !== undefined && { imageUrl: data.imageUrl || null }),
+        ...(imageUrl !== undefined && { imageUrl: imageUrl || null }),
       },
     });
     return toUserResponse(user);

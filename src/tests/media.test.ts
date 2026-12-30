@@ -84,6 +84,14 @@ describe("Recipe images", () => {
     expect(forged.status).toBe(400);
   });
 
+  it("also files the photo saved from the account screen", async () => {
+    const url = await upload();
+    const saved = await request(app).put("/api/auth/account").set(auth()).send({ imageUrl: url });
+
+    expect(saved.status).toBe(200);
+    expect(saved.body.imageUrl).toMatch(/^\/recipe-images\/users\/.+\/[0-9a-f]{16}\.webp\?exp=/);
+  });
+
   it("refuses external images that point inside the network", () => {
     for (const address of ["::ffff:127.0.0.1", "::ffff:192.168.0.32", "100.64.0.1", "127.0.0.1"]) {
       expect([address, mediaService.isPrivateAddress(address)]).toEqual([address, true]);
