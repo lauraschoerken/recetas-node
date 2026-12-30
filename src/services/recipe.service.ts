@@ -11,6 +11,7 @@ import { mediaService } from "./media.service";
 
 import { asActor, setActor } from "../utils/audit";
 
+import { guardFormula, unguardFormula } from "../utils/csv";
 const prisma = new PrismaClient();
 
 type RecipeImportContext = {
@@ -1882,7 +1883,7 @@ export class RecipeService {
   // ──────── CSV Export / Import ────────
 
   private csvField(v: string | null | undefined): string {
-    const s = v == null ? "" : String(v);
+    const s = v == null ? "" : guardFormula(String(v));
     return '"' + s.replace(/"/g, '""') + '"';
   }
 
@@ -2036,7 +2037,25 @@ export class RecipeService {
     if (rows.length < 2) return { importedCount: 0, skipped: [] };
 
     // Fila 0 = cabeceras, saltar
-    const dataRows = rows.slice(1);
+    const dataRows = rows.slice(1).map((row) => row.map(unguardFormula));
+    // Se comprueba todo antes de escribir: un dato roto no puede acabar en una lista vacía.
+    dataRows.forEach((row, index) => {
+      if (row.length < 15) return;
+      for (const cell of [row[13], row[14]]) {
+        let value: unknown;
+        try {
+          value = cell ? JSON.parse(cell) : [];
+        } catch {
+          value = null;
+        }
+        if (!Array.isArray(value)) {
+          throw {
+            httpCode: 400,
+            message: `Fila ${index + 2}: ingredientes o componentes mal formados. No se ha importado nada.`,
+          };
+        }
+      }
+    });
     let importedCount = 0;
     const skipped: { title: string; id: number }[] = [];
 
@@ -2072,15 +2091,8 @@ export class RecipeService {
         continue;
       }
 
-      let ingredients: any[] = [];
-      let components: any[] = [];
-      try {
-        ingredients = ingredientsJson ? JSON.parse(ingredientsJson) : [];
-        components = componentsJson ? JSON.parse(componentsJson) : [];
-      } catch {
-        ingredients = [];
-        components = [];
-      }
+      const ingredients: any[] = ingredientsJson ? JSON.parse(ingredientsJson) : [];
+      const components: any[] = componentsJson ? JSON.parse(componentsJson) : [];
 
       const dto: CreateRecipeDto = {
         title,

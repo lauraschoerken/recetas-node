@@ -1,6 +1,7 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import { householdService } from "./household.service";
 
+import { csvCell } from "../utils/csv";
 const prisma = new PrismaClient();
 
 const IMPORT_TRANSACTION = { maxWait: 10_000, timeout: 5 * 60_000 };
@@ -401,6 +402,7 @@ export const backupService = {
           name: o.name,
           imageUrl: o.imageUrl,
         })),
+        ...(await this.exportWorkouts(userId)),
       },
     };
   },
@@ -409,22 +411,49 @@ export const backupService = {
     if (rows.length === 0) return "";
     const headers = Object.keys(rows[0]);
     const lines = [headers.join(",")];
-    for (const row of rows) {
-      lines.push(
-        headers
-          .map((h) => {
-            const val = row[h];
-            if (val === null || val === undefined) return "";
-            const str = String(val);
-            if (str.includes(",") || str.includes('"') || str.includes("\n")) {
-              return `"${str.replace(/"/g, '""')}"`;
-            }
-            return str;
-          })
-          .join(","),
-      );
-    }
+    for (const row of rows) lines.push(headers.map((h) => csvCell(row[h])).join(","));
     return lines.join("\n");
+  },
+
+  /** Qué lleva el paquete CSV y qué no, para no confundirlo con una copia del servidor. */
+  csvManifest(files: Record<string, string>, data: any) {
+    const count = (key: string) => {
+      const [section, sub] = key.split("_");
+      const value = data.data[key] ?? data.data[section]?.[sub];
+      return Array.isArray(value) ? value.length : 0;
+    };
+    return {
+      format: 1,
+      scope: "account",
+      exportedAt: data.exportDate,
+      files: Object.fromEntries(
+        Object.entries(files).map(([name, content]) => [
+          name,
+          { rows: count(name), headers: content ? content.split("\n")[0].split(",") : [] },
+        ]),
+      ),
+      excluded: [
+        "Bytes de las imágenes (solo sus direcciones)",
+        "Historial de inventario y alertas",
+        "Historial de auditoría",
+        "Otras cuentas, contraseñas, sesiones y claves",
+      ],
+    };
+  },
+
+  async exportWorkouts(userId: number) {
+    const [templates, workouts] = await Promise.all([
+      prisma.workoutTemplate.findMany({ where: { userId }, orderBy: { id: "asc" } }),
+      prisma.workout.findMany({ where: { userId }, include: { template: true }, orderBy: { id: "asc" } }),
+    ]);
+    const portable = ({ id: _id, userId: _user, templateId: _template, createdAt: _c, updatedAt: _u, ...rest }: any) => rest;
+    return {
+      workoutTemplates: templates.map(portable),
+      workouts: workouts.map(({ template, ...workout }) => ({
+        ...portable(workout),
+        templateTitle: template?.title ?? null,
+      })),
+    };
   },
 
   flattenForCsv(data: any): Record<string, string> {
@@ -1436,7 +1465,72 @@ export const backupService = {
       results.dislikedItems = { created, skipped, updated: 0 };
     }
 
+    await this.importWorkouts(prisma, data, userId, mode, results);
+
     return { mode, results };
+  },
+
+  async importWorkouts(
+    db: Prisma.TransactionClient,
+    data: any,
+    userId: number,
+    mode: string,
+    results: Record<string, { created: number; skipped: number; updated: number }>,
+  ) {
+    // En CSV todo llega como texto y vacío significa sin valor.
+    const columns = (type: string) =>
+      Prisma.dmmf.datamodel.models
+        .filter((model) => model.name === "Workout" || model.name === "WorkoutTemplate")
+        .flatMap((model) => model.fields.filter((field) => field.type === type).map((field) => field.name));
+    const numbers = [...columns("Int"), ...columns("Float")];
+    const flags = columns("Boolean");
+    const typed = (row: Record<string, any>) =>
+      Object.fromEntries(
+        Object.entries(row).map(([key, value]) => {
+          if (value === "") return [key, null];
+          if (value !== null && numbers.includes(key)) return [key, Number(value)];
+          if (flags.includes(key)) return [key, value === true || value === "true"];
+          return [key, value];
+        }),
+      ) as any;
+
+    const tally = () => ({ created: 0, skipped: 0, updated: 0 });
+    if (data.workoutTemplates) {
+      const count = tally();
+      for (const row of data.workoutTemplates) {
+        const values = typed(row);
+        const where = { userId_title: { userId, title: values.title } };
+        const existing = await db.workoutTemplate.findUnique({ where });
+        if (!existing) {
+          await db.workoutTemplate.create({ data: { ...values, userId } });
+          count.created++;
+        } else if (mode === "overwrite") {
+          await db.workoutTemplate.update({ where, data: values });
+          count.updated++;
+        } else count.skipped++;
+      }
+      results.workoutTemplates = count;
+    }
+    if (data.workouts) {
+      const count = tally();
+      for (const row of data.workouts) {
+        const { templateTitle, ...values } = typed(row);
+        const performedAt = new Date(values.performedAt);
+        const existing = await db.workout.findFirst({ where: { userId, title: values.title, performedAt } });
+        const template = templateTitle
+          ? await db.workoutTemplate.findUnique({ where: { userId_title: { userId, title: templateTitle } } })
+          : null;
+        const payload = { ...values, performedAt, templateId: template?.id ?? null };
+        if (!existing) {
+          await db.workout.create({ data: { ...payload, userId } });
+          count.created++;
+        } else if (mode === "overwrite") {
+          await db.workout.update({ where: { id: existing.id }, data: payload });
+          count.updated++;
+        } else count.skipped++;
+      }
+      results.workouts = count;
+    }
   },
 
   /** Restaura una copia global: o entra completa o no cambia nada. */

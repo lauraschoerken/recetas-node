@@ -64,6 +64,7 @@ export class BackupController {
       exportDate: data.exportDate,
       version: data.version,
       files: csvFiles,
+      manifest: backupService.csvManifest(csvFiles, data),
     };
   }
 
