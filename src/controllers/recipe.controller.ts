@@ -17,6 +17,8 @@ import { recipeService } from "../services";
 import { authMiddleware, AuthRequest } from "../middlewares";
 import { CreateRecipeDto, UpdateRecipeDto } from "../domain";
 
+import { parseBulkIds } from "../utils/bulkIds";
+
 @JsonController("/recipes")
 @UseBefore(authMiddleware)
 export class RecipeController {
@@ -232,6 +234,28 @@ export class RecipeController {
     }
 
     return recipe;
+  }
+
+  /**
+   * @openapi
+   * /api/recipes/visibility:
+   *   post:
+   *     tags: [Recipes]
+   *     summary: Cambiar la visibilidad de varias recetas propias (preview opcional)
+   *     responses:
+   *       200:
+   *         description: Resultado por receta e ingredientes que quedarían a la vista
+   */
+  @Post("/visibility")
+  async setVisibility(
+    @Body() body: { ids?: unknown; isPublic?: unknown; preview?: unknown },
+    @Req() req: AuthRequest,
+  ) {
+    const ids = parseBulkIds(body?.ids);
+    if (typeof body.isPublic !== "boolean") {
+      throw { httpCode: 400, message: "isPublic debe ser true o false" };
+    }
+    return recipeService.setVisibility(ids, body.isPublic, req.userId!, body.preview === true);
   }
 
   /**

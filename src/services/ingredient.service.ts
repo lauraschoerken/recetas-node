@@ -1107,6 +1107,23 @@ export class IngredientService {
     });
   }
 
+  /** Propone varios a la vez con las mismas reglas que uno solo. */
+  async proposeMany(ids: number[], userId: number) {
+    const results: Array<{ id: number; result: string }> = [];
+    for (const id of ids) {
+      if (await this.propose(id, userId)) {
+        results.push({ id, result: "changed" });
+        continue;
+      }
+      const own = await prisma.ingredient.findFirst({
+        where: { id, createdByUserId: userId },
+        select: { id: true },
+      });
+      results.push({ id, result: own ? "unchanged" : "not_found" });
+    }
+    return { results };
+  }
+
   // --- Override methods ---
   async upsertOverride(
     ingredientId: number,

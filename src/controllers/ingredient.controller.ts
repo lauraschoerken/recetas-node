@@ -15,6 +15,8 @@ import {
 import { ingredientService } from "../services";
 import { authMiddleware, adminMiddleware, AuthRequest } from "../middlewares";
 
+import { parseBulkIds } from "../utils/bulkIds";
+
 @JsonController("/ingredients")
 @UseBefore(authMiddleware)
 export class IngredientController {
@@ -273,6 +275,21 @@ export class IngredientController {
       req.userId,
       req.userRole,
     );
+  }
+
+  /**
+   * @openapi
+   * /api/ingredients/propose:
+   *   post:
+   *     tags: [Ingredients]
+   *     summary: Proponer al catálogo varios ingredientes privados propios
+   *     responses:
+   *       200:
+   *         description: Resultado por ingrediente
+   */
+  @Post("/propose")
+  async proposeMany(@Body() body: { ids?: unknown }, @Req() req: AuthRequest) {
+    return ingredientService.proposeMany(parseBulkIds(body?.ids), req.userId!);
   }
 
   /**

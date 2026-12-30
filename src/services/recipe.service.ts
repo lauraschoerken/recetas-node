@@ -1266,6 +1266,89 @@ export class RecipeService {
     return this.loadSaved(recipe.id, userId);
   }
 
+  /**
+   * Cambia solo la visibilidad de recetas propias, con un resultado por receta.
+   * Con preview no escribe nada y dice qué ingredientes quedarían a la vista.
+   */
+  async setVisibility(
+    ids: number[],
+    isPublic: boolean,
+    userId: number,
+    preview = false,
+  ) {
+    const own = await prisma.recipe.findMany({
+      where: { id: { in: ids }, userId, status: "ACTIVE" },
+      select: { id: true, title: true, isPublic: true },
+    });
+    const byId = new Map(own.map((recipe) => [recipe.id, recipe]));
+    const results: Array<{ id: number; title?: string; result: string }> = [];
+    const exposed = new Set<string>();
+
+    for (const id of ids) {
+      const recipe = byId.get(id);
+      if (!recipe) {
+        results.push({ id, result: "not_found" });
+        continue;
+      }
+      const { title } = recipe;
+      if (recipe.isPublic === isPublic) {
+        results.push({ id, title, result: "unchanged" });
+        continue;
+      }
+      if (preview) {
+        if (isPublic) await this.collectExposedIngredients(id, userId, exposed);
+        results.push({ id, title, result: "change" });
+        continue;
+      }
+      try {
+        if (isPublic) {
+          await this.publishOwnedRecipeTree(id, userId);
+        } else {
+          await this.preserveFollowersBeforeChange(id, userId, "SOURCE_UPDATED");
+          await prisma.recipe.update({ where: { id }, data: { isPublic: false } });
+        }
+        results.push({ id, title, result: "changed" });
+      } catch {
+        results.push({ id, title, result: "error" });
+      }
+    }
+    return { results, exposedIngredients: [...exposed].sort((a, b) => a.localeCompare(b)) };
+  }
+
+  /** Recorre lo mismo que publicaría publishOwnedRecipeTree, sin escribir. */
+  private async collectExposedIngredients(
+    recipeId: number,
+    ownerUserId: number,
+    exposed: Set<string>,
+    visited = new Set<number>(),
+  ): Promise<void> {
+    if (visited.has(recipeId)) return;
+    visited.add(recipeId);
+    const recipe = await prisma.recipe.findFirst({
+      where: { id: recipeId, userId: ownerUserId },
+      select: {
+        ingredients: { select: { ingredient: { select: { name: true, status: true } } } },
+        components: {
+          select: {
+            options: {
+              select: { recipeId: true, ingredient: { select: { name: true, status: true } } },
+            },
+          },
+        },
+      },
+    });
+    if (!recipe) return;
+    const options = recipe.components.flatMap((component) => component.options);
+    for (const { ingredient } of [...recipe.ingredients, ...options]) {
+      if (ingredient && ingredient.status !== "GLOBAL") exposed.add(ingredient.name);
+    }
+    for (const option of options) {
+      if (option.recipeId != null) {
+        await this.collectExposedIngredients(option.recipeId, ownerUserId, exposed, visited);
+      }
+    }
+  }
+
   async update(
     id: number,
     data: UpdateRecipeDto,
