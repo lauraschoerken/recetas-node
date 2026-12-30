@@ -12,6 +12,7 @@ import {
   UseBefore,
   HttpCode,
 } from "routing-controllers";
+import { instanceBackupService } from "../services/instanceBackup.service";
 import { auditService } from "../services/audit.service";
 import { adminService, externalFoodService, mediaService } from "../services";
 import { ExternalFoodCandidate, ExternalFoodSource } from "../services/externalFood.service";
@@ -67,6 +68,34 @@ export class AdminController {
       throw { httpCode: 400, message: "Indica type, entityId y rule" };
     }
     return auditService.dismiss(body.type!, body.entityId!, body.rule);
+  }
+
+  /** @openapi
+   * /api/admin/instance-backup:
+   *   get: { tags: [Admin], summary: "(Admin) Estado de la copia diaria de la instancia", responses: { 200: { description: Estado } } }
+   *   put: { tags: [Admin], summary: "(Admin) Activar o desactivar la copia diaria", responses: { 200: { description: Estado } } }
+   * /api/admin/instance-backup/run:
+   *   post: { tags: [Admin], summary: "(Admin) Lanzar una copia ahora; el resultado se consulta en el estado", responses: { 200: { description: Estado } } }
+   */
+  @Get("/instance-backup")
+  async instanceBackupStatus() {
+    return instanceBackupService.status();
+  }
+
+  @Put("/instance-backup")
+  async setInstanceBackup(@Body() body: { enabled?: unknown }) {
+    if (typeof body?.enabled !== "boolean") throw { httpCode: 400, message: "enabled debe ser true o false" };
+    return instanceBackupService.setEnabled(body.enabled);
+  }
+
+  @Post("/instance-backup/run")
+  async runInstanceBackup() {
+    const status = await instanceBackupService.status();
+    if (!status.available) throw { httpCode: 409, message: "No hay destino de copias: define BACKUP_PATH" };
+    if (status.running) throw { httpCode: 409, message: "Ya hay una copia en curso" };
+    // Puede tardar minutos: el resultado queda en el estado.
+    instanceBackupService.run().catch((error) => console.error("Copia de seguridad fallida:", error.message));
+    return { ...status, running: true };
   }
 
   @Post("/supermarket-prices/search")

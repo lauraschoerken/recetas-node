@@ -20,8 +20,8 @@ RUN npm run build
 FROM node:20-alpine
 WORKDIR /app
 
-# OpenSSL necesario para que Prisma funcione en Alpine
-RUN apk add --no-cache openssl
+# OpenSSL necesario para que Prisma funcione en Alpine; pg_dump para las copias
+RUN apk add --no-cache openssl postgresql16-client
 
 # Solo lo necesario en producción
 COPY --from=builder /app/dist ./dist
