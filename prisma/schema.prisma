@@ -917,3 +917,32 @@ model ProductProposal {
   product          Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
 }
 
+// ── Auditoría ──
+
+// La escriben disparadores de la base (migración 20261230120000): no insertar desde código.
+model AuditEvent {
+  id         Int      @id @default(autoincrement())
+  txId       BigInt
+  entityType String
+  entityId   Int
+  action     String
+  label      String?
+  ownerId    Int?
+  actorId    Int?
+  fields     String[] @default([])
+  createdAt  DateTime @default(now())
+
+  @@unique([txId, entityType, entityId])
+  @@index([createdAt])
+  @@index([entityType, entityId])
+}
+
+model AuditDismissal {
+  id         Int      @id @default(autoincrement())
+  entityType String
+  entityId   Int
+  rule       String
+  createdAt  DateTime @default(now())
+
+  @@unique([entityType, entityId, rule])
+}

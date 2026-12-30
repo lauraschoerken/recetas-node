@@ -13,6 +13,8 @@ import {
 import { mediaService } from "./media.service";
 import { visibleIngredientWhere } from "../utils/ingredientVisibility";
 
+import { asActor } from "../utils/audit";
+
 const prisma = new PrismaClient();
 
 const ingredientInclude = {
@@ -1031,7 +1033,7 @@ export class IngredientService {
       }
     }
 
-    return prisma.ingredient.update({
+    return asActor(prisma, userId, (tx) => tx.ingredient.update({
       where: { id },
       data: {
         name: data.name
@@ -1044,7 +1046,7 @@ export class IngredientService {
         defaultLocation: data.defaultLocation,
       },
       include: ingredientInclude,
-    });
+    }));
   }
 
   async delete(
@@ -1069,7 +1071,7 @@ export class IngredientService {
       };
     }
 
-    await prisma.ingredient.delete({ where: { id } });
+    await asActor(prisma, userId, (tx) => tx.ingredient.delete({ where: { id } }));
     return true;
   }
 
@@ -1083,14 +1085,12 @@ export class IngredientService {
     return result ?? null;
   }
 
-  async setStatus(id: number, status: string): Promise<Ingredient | null> {
+  async setStatus(id: number, status: string, actorId?: number): Promise<Ingredient | null> {
     const ingredient = await prisma.ingredient.findUnique({ where: { id } });
     if (!ingredient) return null;
-    return prisma.ingredient.update({
-      where: { id },
-      data: { status },
-      include: ingredientInclude,
-    });
+    return asActor(prisma, actorId, (tx) =>
+      tx.ingredient.update({ where: { id }, data: { status }, include: ingredientInclude }),
+    );
   }
 
   // Proponer un ingrediente PRIVATE al admin (cambia estado a PENDING)
@@ -1100,11 +1100,9 @@ export class IngredientService {
     if (!ingredient) return null;
     if (ingredient.createdByUserId !== userId) return null; // no es el creador
     if (ingredient.status !== "PRIVATE") return null; // ya está pendiente o global
-    return prisma.ingredient.update({
-      where: { id },
-      data: { status: "PENDING" },
-      include: ingredientInclude,
-    });
+    return asActor(prisma, userId, (tx) =>
+      tx.ingredient.update({ where: { id }, data: { status: "PENDING" }, include: ingredientInclude }),
+    );
   }
 
   /** Propone varios a la vez con las mismas reglas que uno solo. */

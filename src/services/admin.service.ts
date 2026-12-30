@@ -8,6 +8,8 @@ import {
   normalizeUsername,
 } from "../utils/credentials";
 
+import { setActor } from "../utils/audit";
+
 const prisma = new PrismaClient();
 
 const normalizeName = (value: string) =>
@@ -935,6 +937,7 @@ export class AdminService {
 
   async markIngredientReviewed(id: number, actorUserId: number) {
     return prisma.$transaction(async (tx) => {
+      await setActor(tx, actorUserId);
       const ingredient = await tx.ingredient.update({
         where: { id },
         data: { reviewedAt: new Date(), reviewedByUserId: actorUserId },
@@ -966,6 +969,7 @@ export class AdminService {
     };
 
     return prisma.$transaction(async (tx) => {
+      await setActor(tx, actorUserId);
       for (const sourceId of sources) {
         const targetVariants = await tx.ingredientVariant.findMany({ where: { ingredientId: targetId } });
         const sourceVariants = await tx.ingredientVariant.findMany({ where: { ingredientId: sourceId } });

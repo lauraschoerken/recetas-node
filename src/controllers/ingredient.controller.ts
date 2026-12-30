@@ -855,8 +855,8 @@ export class IngredientController {
    */
   @Patch("/:id/approve")
   @UseBefore(adminMiddleware)
-  async approve(@Param("id") id: number) {
-    return ingredientService.setStatus(id, "GLOBAL");
+  async approve(@Param("id") id: number, @Req() req: AuthRequest) {
+    return ingredientService.setStatus(id, "GLOBAL", req.userId);
   }
 
   /**
@@ -868,7 +868,7 @@ export class IngredientController {
    */
   @Patch("/:id/reject")
   @UseBefore(adminMiddleware)
-  async reject(@Param("id") id: number) {
-    return ingredientService.setStatus(id, "REJECTED");
+  async reject(@Param("id") id: number, @Req() req: AuthRequest) {
+    return ingredientService.setStatus(id, "REJECTED", req.userId);
   }
 }

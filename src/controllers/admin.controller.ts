@@ -12,6 +12,7 @@ import {
   UseBefore,
   HttpCode,
 } from "routing-controllers";
+import { auditService } from "../services/audit.service";
 import { adminService, externalFoodService, mediaService } from "../services";
 import { ExternalFoodCandidate, ExternalFoodSource } from "../services/externalFood.service";
 import { searchSupermarketPrices } from "../services/supermarketPrice.service";
@@ -20,6 +21,54 @@ import { authMiddleware, adminMiddleware, AuthRequest } from "../middlewares";
 @JsonController("/admin")
 @UseBefore(authMiddleware, adminMiddleware)
 export class AdminController {
+  /** @openapi
+   * /api/admin/audit/history:
+   *   get: { tags: [Admin], summary: "(Admin) Historial de recetas e ingredientes (un año)", responses: { 200: { description: Eventos } } }
+   */
+  @Get("/audit/history")
+  async auditHistory(
+    @QueryParam("type") type?: string,
+    @QueryParam("entityId") entityId?: number,
+    @QueryParam("page") page?: number,
+    @QueryParam("pageSize") pageSize?: number,
+  ) {
+    return auditService.history({ type, entityId, page, pageSize });
+  }
+
+  /** @openapi
+   * /api/admin/audit/recent:
+   *   get: { tags: [Admin], summary: "(Admin) Lo último creado", responses: { 200: { description: Recetas e ingredientes } } }
+   */
+  @Get("/audit/recent")
+  async auditRecent(@QueryParam("limit") limit?: number) {
+    return auditService.recent(limit);
+  }
+
+  /** @openapi
+   * /api/admin/audit/recipes:
+   *   get: { tags: [Admin], summary: "(Admin) Calidad de las recetas, solo lectura", responses: { 200: { description: Hallazgos } } }
+   */
+  @Get("/audit/recipes")
+  async auditRecipes(
+    @QueryParam("issue") issue?: string,
+    @QueryParam("page") page?: number,
+    @QueryParam("pageSize") pageSize?: number,
+  ) {
+    return auditService.recipeQuality({ issue, page, pageSize });
+  }
+
+  /** @openapi
+   * /api/admin/audit/dismiss:
+   *   post: { tags: [Admin], summary: "(Admin) Marcar un hallazgo como falso positivo", responses: { 200: { description: Guardado } } }
+   */
+  @Post("/audit/dismiss")
+  async auditDismiss(@Body() body: { type?: string; entityId?: number; rule?: string }) {
+    if (!["recipe", "ingredient"].includes(String(body?.type)) || !Number.isInteger(body?.entityId) || !body?.rule) {
+      throw { httpCode: 400, message: "Indica type, entityId y rule" };
+    }
+    return auditService.dismiss(body.type!, body.entityId!, body.rule);
+  }
+
   @Post("/supermarket-prices/search")
   async searchSupermarketPrices(@Body() body?: { query?: string }) {
     return searchSupermarketPrices(body?.query);

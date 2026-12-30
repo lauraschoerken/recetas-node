@@ -9,6 +9,8 @@ import {
 } from "../domain";
 import { mediaService } from "./media.service";
 
+import { asActor, setActor } from "../utils/audit";
+
 const prisma = new PrismaClient();
 
 type RecipeImportContext = {
@@ -230,10 +232,9 @@ export class RecipeService {
     if (!recipe) return;
 
     if (!recipe.isPublic) {
-      await prisma.recipe.update({
-        where: { id: recipe.id },
-        data: { isPublic: true },
-      });
+      await asActor(prisma, ownerUserId, (tx) =>
+        tx.recipe.update({ where: { id: recipe.id }, data: { isPublic: true } }),
+      );
     }
     await this.publishRecipeIngredients(recipe.id);
 
@@ -1305,7 +1306,9 @@ export class RecipeService {
           await this.publishOwnedRecipeTree(id, userId);
         } else {
           await this.preserveFollowersBeforeChange(id, userId, "SOURCE_UPDATED");
-          await prisma.recipe.update({ where: { id }, data: { isPublic: false } });
+          await asActor(prisma, userId, (tx) =>
+            tx.recipe.update({ where: { id }, data: { isPublic: false } }),
+          );
         }
         results.push({ id, title, result: "changed" });
       } catch {
@@ -1379,6 +1382,7 @@ export class RecipeService {
     // Quitar lo anterior y poner lo nuevo va junto: si algo falla, la receta
     // se queda como estaba.
     await prisma.$transaction(async (tx) => {
+      await setActor(tx, userId);
       if (ingredients) {
         await tx.recipeIngredient.deleteMany({ where: { recipeId: id } });
       }
@@ -1430,6 +1434,7 @@ export class RecipeService {
     await this.ensureLatestRevision(id);
     await this.preserveFollowersBeforeChange(id, existing.userId, "SOURCE_ARCHIVED");
     await prisma.$transaction([
+      setActor(prisma, userId),
       prisma.recipe.update({
         where: { id },
         data: { status: "ARCHIVED", archivedAt: new Date(), isPublic: false },
