@@ -768,6 +768,17 @@ export class RecipeService {
    * archives a recipe. Existing personal versions are only notified; a new
    * private copy is created solely for users who only had a favourite.
    */
+  /** Antes de borrar una cuenta: quien guardaba sus recetas conserva una copia privada. */
+  async preserveFollowersOfAccount(ownerUserId: number): Promise<void> {
+    const recipes = await prisma.recipe.findMany({
+      where: { userId: ownerUserId, status: "ACTIVE" },
+      select: { id: true },
+    });
+    for (const { id } of recipes) {
+      await this.preserveFollowersBeforeChange(id, ownerUserId, "SOURCE_ARCHIVED");
+    }
+  }
+
   private async preserveFollowersBeforeChange(
     recipeId: number,
     ownerUserId: number,

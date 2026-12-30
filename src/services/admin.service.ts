@@ -10,6 +10,7 @@ import {
 
 import { setActor } from "../utils/audit";
 
+import { recipeService } from "./recipe.service";
 const prisma = new PrismaClient();
 
 const normalizeName = (value: string) =>
@@ -206,6 +207,7 @@ export class AdminService {
   }
 
   async deleteUser(userId: number) {
+    await recipeService.preserveFollowersOfAccount(userId);
     await prisma.user.delete({ where: { id: userId } });
   }
 
