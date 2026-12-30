@@ -268,6 +268,7 @@ export class RecipeService {
       hidden?: string;
       favorite?: boolean;
       userRole?: string;
+      ids?: number[];
     } = {},
   ): Promise<{
     data: RecipeWithComponents[];
@@ -292,6 +293,7 @@ export class RecipeService {
       hidden = "exclude",
       favorite = false,
       userRole,
+      ids,
     } = opts;
 
     // Filtro de visibilidad
@@ -420,6 +422,8 @@ export class RecipeService {
           ? [{ id: { notIn: replacedSourceIds } }]
           : []),
         ...(searchIds !== null ? [{ id: { in: searchIds } }] : []),
+        // Se suma a la visibilidad: pedir un id nunca lo hace visible.
+        ...(ids ? [{ id: { in: ids } }] : []),
         ...ingredientFilters,
         ...(difficulty
           ? [

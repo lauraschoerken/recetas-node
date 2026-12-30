@@ -98,7 +98,15 @@ export class RecipeController {
     @QueryParam("author") author?: number,
     @QueryParam("hidden") hidden?: string,
     @QueryParam("favorite") favorite?: string,
+    @QueryParam("ids") ids?: string,
   ) {
+    const parsedIds = ids
+      ? ids
+          .split(",")
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n > 0)
+          .slice(0, 50)
+      : undefined;
     const parsedTagIds = tagIds
       ? tagIds
           .split(",")
@@ -131,6 +139,7 @@ export class RecipeController {
       excludeTagIds: parsedExcludeTagIds,
       sortBy,
       sortOrder,
+      ids: parsedIds,
       authorId: author,
       hidden,
       favorite: favorite === "true",
