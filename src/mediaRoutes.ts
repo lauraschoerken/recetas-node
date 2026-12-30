@@ -82,6 +82,15 @@ export function registerMediaRoutes(app: Express) {
     },
   );
 
+  app.get("/api/media/library", authMiddleware, async (req: AuthRequest, res: Response) => {
+    try {
+      const search = String(req.query.q ?? "");
+      return res.json(await mediaService.library(req.userId!, search, Number(req.query.page)));
+    } catch {
+      return res.status(500).json({ error: "No se pudieron cargar las imágenes." });
+    }
+  });
+
   app.get("/recipe-images/*", async (req: Request, res: Response) => {
     try {
       const relative = String(req.params[0] || "").replace(/\\/g, "/");

@@ -238,6 +238,28 @@ export class AdminController {
     return externalFoodService.importCandidate(candidate, req.userId!);
   }
 
+  /** @openapi
+   * /api/admin/media/external:
+   *   get: { tags: [Admin], summary: "(Admin) Enlaces de imagen externos y dónde se usan", responses: { 200: { description: Inventario } } }
+   */
+  @Get("/media/external")
+  async externalImages() {
+    return mediaService.externalInventory();
+  }
+
+  /** @openapi
+   * /api/admin/media/migrate:
+   *   post: { tags: [Admin], summary: "(Admin) Guardar en el servidor las imágenes elegidas", responses: { 200: { description: Resultado por enlace } } }
+   */
+  @Post("/media/migrate")
+  async migrateImages(@Body() body: { urls?: unknown }) {
+    const urls = Array.isArray(body?.urls) ? body.urls.filter((url): url is string => typeof url === "string") : [];
+    if (urls.length === 0 || urls.length > 50) {
+      throw { httpCode: 400, message: "Selecciona entre 1 y 50 imágenes" };
+    }
+    return mediaService.migrate([...new Set(urls)]);
+  }
+
   @Post("/media/sync")
   async syncMedia() {
     return mediaService.syncDatabaseImages();

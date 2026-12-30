@@ -145,3 +145,74 @@ describe("Recipe images", () => {
     expect(mediaService.isPrivateAddress("93.184.216.34")).toBe(false);
   });
 });
+
+describe("Photos already on the server", () => {
+  const { PrismaClient } = require("@prisma/client");
+  const db = new PrismaClient();
+  let owner: { id: number; token: string };
+  let mate: { id: number; token: string };
+  let stranger: { id: number; token: string };
+  let admin: { id: number; token: string };
+  let household: number;
+  const auth = (user: { token: string }) => ({ Authorization: `Bearer ${user.token}` });
+  const library = async (user: { token: string }, q = "") =>
+    (await request(app).get(`/api/media/library?q=${q}`).set(auth(user))).body.items as any[];
+
+  beforeAll(async () => {
+    owner = await createTestUser("lib_owner");
+    mate = await createTestUser("lib_mate");
+    stranger = await createTestUser("lib_stranger");
+    admin = await createTestUser("lib_admin");
+    await db.user.update({ where: { id: admin.id }, data: { role: "ADMIN" } });
+    household = (
+      await db.household.create({
+        data: { name: "Casa de prueba", members: { create: [{ userId: owner.id }, { userId: mate.id }] } },
+      })
+    ).id;
+  });
+
+  afterAll(async () => {
+    await db.household.delete({ where: { id: household } });
+    for (const user of [owner, mate, stranger, admin]) await cleanupTestUser(user.id);
+    await db.$disconnect();
+  });
+
+  it("lists own and household photos, and nobody else's", async () => {
+    const url = (
+      await request(app)
+        .post("/api/media/upload")
+        .set(auth(owner))
+        .attach("image", await photo(), "foto.jpg")
+    ).body.url as string;
+    await db.recipe.create({ data: { title: "Tarta de casa", userId: owner.id, imageUrl: url.split("?")[0] } });
+
+    expect(await library(mate, "tarta")).toEqual([expect.objectContaining({ name: "Tarta de casa", mine: false })]);
+    expect((await library(mate, "tarta"))[0].url).toMatch(/sig=/);
+    expect(await library(stranger)).toEqual([]);
+  });
+
+  it("migrates only the external addresses that were chosen", async () => {
+    const chosen = `https://fotos.invalid/${Date.now()}-a.jpg`;
+    const kept = `https://fotos.invalid/${Date.now()}-b.jpg`;
+    const first = await db.recipe.create({ data: { title: "Uno", userId: owner.id, imageUrl: chosen } });
+    const second = await db.recipe.create({ data: { title: "Dos", userId: owner.id, imageUrl: chosen } });
+    const other = await db.recipe.create({ data: { title: "Tres", userId: owner.id, imageUrl: kept } });
+    const mirror = jest.spyOn(mediaService, "mirrorExternalUrl").mockResolvedValue("/recipe-images/recipes/Uno/a.webp");
+
+    const inventory = (await request(app).get("/api/admin/media/external").set(auth(admin))).body;
+    const res = await request(app)
+      .post("/api/admin/media/migrate")
+      .set(auth(admin))
+      .send({ urls: [chosen, "https://no-esta.invalid/x.jpg"] });
+
+    expect(inventory.find((item: any) => item.url === chosen).uses).toHaveLength(2);
+    expect(res.body.results.map((item: any) => item.result)).toEqual(["migrated", "not_found"]);
+    expect(mirror).toHaveBeenCalledTimes(1);
+    const urls = await Promise.all(
+      [first, second, other].map(async (item) => (await db.recipe.findUnique({ where: { id: item.id } })).imageUrl),
+    );
+    expect(urls).toEqual(["/recipe-images/recipes/Uno/a.webp", "/recipe-images/recipes/Uno/a.webp", kept]);
+    mirror.mockRestore();
+    expect((await request(app).get("/api/admin/media/external").set(auth(owner))).status).toBe(403);
+  });
+});

@@ -204,8 +204,8 @@ export class MediaService {
     return !/^[23][0-9a-f]{3}:/i.test(address);
   }
 
-  async syncDatabaseImages(): Promise<MediaSyncResult> {
-    const [users, recipes, ingredients, ingredientOverrides, products, productOverrides] =
+  private async imageRecords(): Promise<ImageRecord[]> {
+    const [users, recipes, ingredients, ingredientOverrides, products, productOverrides, stores] =
       await Promise.all([
         prisma.user.findMany({ where: { imageUrl: { not: null } }, select: { id: true, imageUrl: true, name: true } }),
         prisma.recipe.findMany({ where: { imageUrl: { not: null } }, select: { id: true, imageUrl: true, title: true } }),
@@ -213,6 +213,7 @@ export class MediaService {
         prisma.ingredientUserOverride.findMany({ where: { imageUrl: { not: null } }, select: { id: true, imageUrl: true, ingredient: { select: { name: true } } } }),
         prisma.product.findMany({ where: { imageUrl: { not: null } }, select: { id: true, imageUrl: true, name: true } }),
         prisma.productUserOverride.findMany({ where: { imageUrl: { not: null } }, select: { id: true, imageUrl: true, product: { select: { name: true } } } }),
+        prisma.userStore.findMany({ where: { logoUrl: { not: null } }, select: { id: true, logoUrl: true, name: true } }),
       ]);
 
     const records: ImageRecord[] = [
@@ -222,8 +223,99 @@ export class MediaService {
       ...ingredientOverrides.map((item) => ({ ...item, type: "ingredientOverride", scope: "ingredient-overrides", name: item.ingredient.name, update: (imageUrl: string) => prisma.ingredientUserOverride.update({ where: { id: item.id }, data: { imageUrl } }) })),
       ...products.map((item) => ({ ...item, type: "product", scope: "products", name: item.name, update: (imageUrl: string) => prisma.product.update({ where: { id: item.id }, data: { imageUrl } }) })),
       ...productOverrides.map((item) => ({ ...item, type: "productOverride", scope: "product-overrides", name: item.product.name, update: (imageUrl: string) => prisma.productUserOverride.update({ where: { id: item.id }, data: { imageUrl } }) })),
+      ...stores.map((item) => ({ id: item.id, imageUrl: item.logoUrl, name: item.name, type: "store", scope: "stores", update: (logoUrl: string) => prisma.userStore.update({ where: { id: item.id }, data: { logoUrl } }) })),
     ];
+    return records;
+  }
 
+  /** Fotos alojadas aquí que puede reutilizar: las propias y las de su hogar. */
+  async library(userId: number, search = "", page = 1) {
+    const memberships = await prisma.householdMember.findMany({
+      where: { household: { members: { some: { userId } } } },
+      select: { userId: true },
+    });
+    const ids = [...new Set([userId, ...memberships.map((member) => member.userId)])];
+    const local = { startsWith: `${mediaBase()}/` };
+    const [recipes, ingredients, overrides] = await Promise.all([
+      prisma.recipe.findMany({
+        where: { userId: { in: ids }, status: "ACTIVE", imageUrl: local },
+        select: { imageUrl: true, title: true, userId: true },
+        orderBy: { updatedAt: "desc" },
+      }),
+      prisma.ingredient.findMany({
+        where: { createdByUserId: { in: ids }, imageUrl: local },
+        select: { imageUrl: true, name: true, createdByUserId: true },
+        orderBy: { updatedAt: "desc" },
+      }),
+      prisma.ingredientUserOverride.findMany({
+        where: { userId: { in: ids }, imageUrl: local },
+        select: { imageUrl: true, userId: true, ingredient: { select: { name: true } } },
+      }),
+    ]);
+
+    // El nombre del archivo es el hash del contenido: la misma foto sale una vez.
+    const found = new Map<string, { url: string; name: string; mine: boolean }>();
+    const add = (url: string | null, name: string, owner: number | null) => {
+      if (!url) return;
+      const key = url.split("?")[0].split("/").pop()!;
+      const known = found.get(key);
+      if (!known) found.set(key, { url, name, mine: owner === userId });
+      else if (owner === userId) known.mine = true;
+    };
+    for (const item of recipes) add(item.imageUrl, item.title, item.userId);
+    for (const item of ingredients) add(item.imageUrl, item.name, item.createdByUserId);
+    for (const item of overrides) add(item.imageUrl, item.ingredient.name, item.userId);
+    for (const id of ids) {
+      const folder = path.join(this.rootPath, "_uploads", String(id));
+      const files = await fs.promises.readdir(folder).catch(() => [] as string[]);
+      for (const file of files) add(this.publicUrl(path.join("_uploads", String(id), file)), "", id);
+    }
+
+    const needle = this.folderName(search).toLowerCase();
+    const all = [...found.values()].filter(
+      (item) => !search.trim() || this.folderName(item.name).toLowerCase().includes(needle),
+    );
+    const size = 40;
+    const start = (Math.max(Math.trunc(page) || 1, 1) - 1) * size;
+    return { items: all.slice(start, start + size), total: all.length };
+  }
+
+  /** Enlaces externos en uso, agrupados. No hace ninguna petición a sus dominios. */
+  async externalInventory() {
+    const groups = new Map<string, Array<{ type: string; id: number; name: string }>>();
+    for (const record of await this.imageRecords()) {
+      const url = record.imageUrl?.trim();
+      if (!url || this.isLocalUrl(url) || !/^https?:\/\//i.test(url)) continue;
+      const uses = groups.get(url) ?? [];
+      uses.push({ type: record.type, id: record.id, name: record.name });
+      groups.set(url, uses);
+    }
+    return [...groups].map(([url, uses]) => ({ url, uses }));
+  }
+
+  /** Solo descarga direcciones que ya están en el inventario, nunca una cualquiera. */
+  async migrate(urls: string[]) {
+    const records = await this.imageRecords();
+    const results: Array<{ url: string; result: string; error?: string }> = [];
+    for (const url of urls) {
+      const uses = records.filter((record) => record.imageUrl?.trim() === url && !this.isLocalUrl(url));
+      if (uses.length === 0) {
+        results.push({ url, result: "not_found" });
+        continue;
+      }
+      try {
+        const stored = await this.mirrorExternalUrl(url, uses[0].scope, uses[0].name);
+        for (const record of uses) await record.update(stored);
+        results.push({ url, result: "migrated" });
+      } catch (error) {
+        results.push({ url, result: "failed", error: error instanceof Error ? error.message : "Error desconocido" });
+      }
+    }
+    return { results };
+  }
+
+  async syncDatabaseImages(): Promise<MediaSyncResult> {
+    const records = await this.imageRecords();
     const result: MediaSyncResult = { checked: records.length, localized: 0, skipped: 0, failed: [] };
     for (const record of records) {
       const original = record.imageUrl?.trim();
