@@ -231,7 +231,7 @@ export class IngredientService {
       sortOrder?: "asc" | "desc";
       authorId?: number;
       location?: string;
-      statusFilter?: string; // 'GLOBAL' | 'PRIVATE' | 'PENDING'
+      statusFilter?: string; // 'GLOBAL' | 'PRIVATE' | 'PENDING' | 'REJECTED'
       hasNutrition?: boolean;
       minCalories?: number;
       maxCalories?: number;
@@ -276,6 +276,8 @@ export class IngredientService {
       visibilityFilter = { createdByUserId: userId, status: "PRIVATE" };
     } else if (statusParam === "PENDING" && userId) {
       visibilityFilter = { createdByUserId: userId, status: "PENDING" };
+    } else if (statusParam === "REJECTED" && userId) {
+      visibilityFilter = { createdByUserId: userId, status: "REJECTED" };
     } else {
       visibilityFilter = this.visibilityFilter(userId);
     }
@@ -343,7 +345,8 @@ export class IngredientService {
     const where: Record<string, unknown> = {
       AND: [
         visibilityFilter,
-        ...(authorId != null ? [{ createdByUserId: authorId }] : []),
+        // 0 = catálogo sin autor conocido
+        ...(authorId != null ? [{ createdByUserId: authorId || null }] : []),
         ...(disliked && userId
           ? [{ dislikedByUsers: { some: { userId } } }]
           : []),

@@ -194,7 +194,7 @@ export class RecipeService {
       if (taken) continue;
       await prisma.ingredient.update({
         where: { id },
-        data: { status: "GLOBAL", createdByUserId: null },
+        data: { status: "GLOBAL" }, // el creador se conserva
       });
     }
   }

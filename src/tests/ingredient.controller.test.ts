@@ -74,7 +74,7 @@ describe("Ingredient Controller", () => {
 
         expect(publishedIngredientRes.status).toBe(200);
         expect(publishedIngredientRes.body.status).toBe("GLOBAL");
-        expect(publishedIngredientRes.body.createdByUserId).toBeNull();
+        expect(publishedIngredientRes.body.createdByUserId).toBe(owner.id);
 
         const ownerDeleteRes = await request(app)
           .delete(`/api/ingredients/${ingredientRes.body.id}`)
@@ -94,7 +94,17 @@ describe("Ingredient Controller", () => {
           .set("Authorization", `Bearer ${owner.token}`);
 
         expect(stillPublicIngredientRes.body.status).toBe("GLOBAL");
-        expect(stillPublicIngredientRes.body.createdByUserId).toBeNull();
+        expect(stillPublicIngredientRes.body.createdByUserId).toBe(owner.id);
+
+        const byCreator = await request(app)
+          .get(`/api/ingredients?author=${owner.id}&search=${encodeURIComponent(uniqueName)}`)
+          .set("Authorization", `Bearer ${testUser.token}`);
+        expect(byCreator.body.data.map((item: any) => item.id)).toContain(ingredientRes.body.id);
+
+        const unattributed = await request(app)
+          .get(`/api/ingredients?author=0&search=${encodeURIComponent(uniqueName)}`)
+          .set("Authorization", `Bearer ${testUser.token}`);
+        expect(unattributed.body.data).toHaveLength(0);
 
         const listRes = await request(app)
           .get(`/api/ingredients?search=${encodeURIComponent(uniqueName)}`)
