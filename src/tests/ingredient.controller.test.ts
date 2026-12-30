@@ -112,6 +112,39 @@ describe("Ingredient Controller", () => {
     });
   });
 
+  describe("GET /api/ingredients/search", () => {
+    it("prioritizes exact and prefix matches before incidental matches", async () => {
+      const suffix = Date.now();
+      const query = `salrelevancia${suffix}`;
+      const names = [
+        `${query} fina`,
+        ...Array.from({ length: 11 }, (_, index) =>
+          `A ingrediente ${String(index).padStart(2, "0")} con ${query}`,
+        ),
+      ];
+
+      for (const name of names) {
+        const ingredient = await prisma.ingredient.create({
+          data: {
+            name,
+            unit: "g",
+            status: "PRIVATE",
+            createdByUserId: testUser.id,
+          },
+        });
+        createdIngredientIds.push(ingredient.id);
+      }
+
+      const res = await request(app)
+        .get(`/api/ingredients/search?q=${encodeURIComponent(query)}`)
+        .set("Authorization", `Bearer ${testUser.token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toHaveLength(10);
+      expect(res.body[0].name).toBe(`${query} fina`);
+    });
+  });
+
   describe("POST /api/ingredients", () => {
     it("should create a new ingredient", async () => {
       const timestamp = Date.now();

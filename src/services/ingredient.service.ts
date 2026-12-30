@@ -10,6 +10,8 @@ import {
   CreateVariantDto,
   UpdateVariantDto,
 } from "../domain";
+import { mediaService } from "./media.service";
+import { visibleIngredientWhere } from "../utils/ingredientVisibility";
 
 const prisma = new PrismaClient();
 
@@ -141,24 +143,7 @@ export class IngredientService {
    * makes every ingredient needed to prepare it discoverable.
    */
   private visibilityFilter(userId?: number): Prisma.IngredientWhereInput {
-    const publicRecipeUsage: Prisma.IngredientWhereInput[] = [
-      { recipes: { some: { recipe: { isPublic: true } } } },
-      {
-        componentOptions: {
-          some: { component: { recipe: { isPublic: true } } },
-        },
-      },
-    ];
-
-    return userId
-      ? {
-          OR: [
-            { status: "GLOBAL" },
-            { createdByUserId: userId },
-            ...publicRecipeUsage,
-          ],
-        }
-      : { OR: [{ status: "GLOBAL" }, ...publicRecipeUsage] };
+    return visibleIngredientWhere(userId);
   }
 
   private async touchIngredient(ingredientId: number): Promise<void> {
@@ -257,6 +242,7 @@ export class IngredientService {
       minFat?: number;
       maxFat?: number;
       tagIds?: number[]; // filtrar por tags asignadas
+      disliked?: boolean;
     } = {},
   ): Promise<{ data: Ingredient[]; total: number }> {
     const {
@@ -279,6 +265,7 @@ export class IngredientService {
       minFat,
       maxFat,
       tagIds,
+      disliked,
     } = opts;
 
     // Filtro de estado/visibilidad
@@ -357,6 +344,9 @@ export class IngredientService {
       AND: [
         visibilityFilter,
         ...(authorId != null ? [{ createdByUserId: authorId }] : []),
+        ...(disliked && userId
+          ? [{ dislikedByUsers: { some: { userId } } }]
+          : []),
       ],
       ...searchFilter,
       ...locationFilter,
@@ -460,20 +450,41 @@ export class IngredientService {
   }
 
   async search(query: string, userId?: number): Promise<Ingredient[]> {
-    const pattern = `%${query}%`;
+    const trimmedQuery = query.trim();
+    if (!trimmedQuery) return [];
+    const pattern = `%${trimmedQuery}%`;
+    const prefixPattern = `${trimmedQuery}%`;
+    const wordPattern = `% ${trimmedQuery}%`;
     // Búsqueda insensible a tildes usando unaccent (extensión PostgreSQL)
     const rows = await prisma.$queryRaw<{ id: number }[]>(
       Prisma.sql`SELECT id FROM "Ingredient"
-        WHERE unaccent(lower(name)) LIKE unaccent(lower(${pattern}))`,
+        WHERE unaccent(lower(name)) LIKE unaccent(lower(${pattern}))
+        ORDER BY
+          CASE
+            WHEN unaccent(lower(name)) = unaccent(lower(${trimmedQuery})) THEN 0
+            WHEN unaccent(lower(name)) LIKE unaccent(lower(${prefixPattern})) THEN 1
+            WHEN unaccent(lower(name)) LIKE unaccent(lower(${wordPattern})) THEN 2
+            ELSE 3
+          END,
+          length(name),
+          name ASC`,
     );
     const ids = rows.map((r) => r.id);
     if (ids.length === 0) return [];
-    const results = await prisma.ingredient.findMany({
+    const visibleResults = await prisma.ingredient.findMany({
       where: { AND: [{ id: { in: ids } }, this.visibilityFilter(userId)] },
-      orderBy: { name: "asc" },
-      take: 10,
       include: ingredientInclude,
     });
+    const resultById = new Map(
+      visibleResults.map((ingredient) => [ingredient.id, ingredient]),
+    );
+    const results = ids
+      .map((id) => resultById.get(id))
+      .filter(
+        (ingredient): ingredient is (typeof visibleResults)[number] =>
+          Boolean(ingredient),
+      )
+      .slice(0, 10);
     if (userId && results.length > 0) {
       return this.applyUserOverrides(
         results as unknown as Ingredient[],
@@ -493,6 +504,7 @@ export class IngredientService {
       trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
     const unit = data.unit === "ml" ? "ml" : "g";
     const isAdmin = !userId || userRole === "ADMIN";
+    const localizedImageUrl = await mediaService.localizeOrKeep(data.imageUrl, "ingredients", normalizedName);
 
     // Buscar ingrediente GLOBAL existente con el mismo nombre
     const existing = await prisma.ingredient.findFirst({
@@ -514,7 +526,7 @@ export class IngredientService {
         data: {
           name: normalizedName,
           unit: unit,
-          imageUrl: data.imageUrl ?? existing.imageUrl,
+          imageUrl: localizedImageUrl ?? existing.imageUrl,
           defaultLocation: data.defaultLocation ?? existing.defaultLocation,
         },
         include: ingredientInclude,
@@ -527,7 +539,7 @@ export class IngredientService {
       data: {
         name: normalizedName,
         unit: unit,
-        imageUrl: data.imageUrl,
+        imageUrl: localizedImageUrl,
         defaultLocation: data.defaultLocation || null,
         status: isAdmin ? "GLOBAL" : "PRIVATE",
         createdByUserId: userId ?? null,
@@ -588,7 +600,7 @@ export class IngredientService {
         };
       }
       const imageUrl = String(row?.imageUrl ?? "").trim();
-      if (!/^https:\/\//i.test(imageUrl)) {
+      if (!/^https:\/\//i.test(imageUrl) && !mediaService.isLocalUrl(imageUrl)) {
         throw {
           httpCode: 400,
           message: `El ingrediente "${name}" necesita imageUrl con una imagen HTTPS pública y directa`,
@@ -911,6 +923,9 @@ export class IngredientService {
   ): Promise<Ingredient | null> {
     const ingredient = await prisma.ingredient.findUnique({ where: { id } });
     if (!ingredient) return null;
+    const localizedImageUrl = data.imageUrl === undefined
+      ? undefined
+      : await mediaService.localizeOrKeep(data.imageUrl, "ingredients", ingredient.name);
 
     // Usuario no-admin editando un ingrediente GLOBAL → guardar en override personal
     if (userId && userRole !== "ADMIN" && ingredient.status === "GLOBAL") {
@@ -919,7 +934,7 @@ export class IngredientService {
         defaultLocation?: string | null;
         preferredUnit?: string | null;
       } = {};
-      if (data.imageUrl !== undefined) overrideData.imageUrl = data.imageUrl;
+      if (localizedImageUrl !== undefined) overrideData.imageUrl = localizedImageUrl;
       if (data.defaultLocation !== undefined)
         overrideData.defaultLocation = data.defaultLocation;
       if (data.preferredUnit !== undefined)
@@ -1022,7 +1037,7 @@ export class IngredientService {
           : undefined,
         unit: data.unit,
         preferredUnit: data.preferredUnit,
-        imageUrl: data.imageUrl,
+        imageUrl: localizedImageUrl,
         defaultLocation: data.defaultLocation,
       },
       include: ingredientInclude,
@@ -1101,10 +1116,18 @@ export class IngredientService {
       purchaseIsIndifferent?: boolean;
     },
   ) {
+    const localizedImageUrl = data.imageUrl === undefined
+      ? undefined
+      : await mediaService.localizeOrKeep(
+          data.imageUrl,
+          "ingredient-overrides",
+          (await prisma.ingredient.findUnique({ where: { id: ingredientId }, select: { name: true } }))?.name ?? "",
+        );
+    const localizedData = { ...data, ...(localizedImageUrl !== undefined ? { imageUrl: localizedImageUrl } : {}) };
     return prisma.ingredientUserOverride.upsert({
       where: { userId_ingredientId: { userId, ingredientId } },
-      create: { userId, ingredientId, ...data },
-      update: data,
+      create: { userId, ingredientId, ...localizedData },
+      update: localizedData,
     });
   }
 

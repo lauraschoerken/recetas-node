@@ -10,10 +10,20 @@ export interface Recipe {
   difficulty?: string | null;
   servings: number;
   isPublic: boolean;
+  status?: string;
   userId: number;
   createdAt: Date;
   updatedAt: Date;
   isHiddenForCurrentUser?: boolean;
+  isFavorite?: boolean;
+  sourceRecipeId?: number | null;
+  sourceRevisionId?: number | null;
+  sourceTitleSnapshot?: string | null;
+  sourceAuthorSnapshot?: string | null;
+  sourceAvailable?: boolean;
+  sourceUpdateAvailable?: boolean;
+  sourceChangeReason?: string | null;
+  sourceChangedAt?: Date | null;
 }
 
 export interface RecipeComponentOption {
@@ -75,6 +85,8 @@ export interface CreateComponentOptionDto {
   quantity?: number;
   unit?: string;
   recipeServings?: number;
+  pinnedRevisionId?: number;
+  recipeSnapshot?: unknown;
 }
 
 export interface CreateComponentDto {
@@ -103,6 +115,8 @@ export interface CreateRecipeDto {
     variantId?: number | null;
     cookedVariantId?: number | null;
     imageUrl?: string | null;
+    purpose?: string;
+    sortOrder?: number;
   }[];
   components?: CreateComponentDto[];
 }
@@ -125,6 +139,8 @@ export interface UpdateRecipeDto {
     variantId?: number | null;
     cookedVariantId?: number | null;
     imageUrl?: string | null;
+    purpose?: string;
+    sortOrder?: number;
   }[];
   components?: CreateComponentDto[];
 }

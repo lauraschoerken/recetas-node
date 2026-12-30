@@ -9,6 +9,7 @@ export type WeekPlanType = "meal" | "prep";
 
 export interface WeekPlan {
   id: number;
+  version: number;
   plannedDate: Date;
   servings: number;
   type: WeekPlanType;
@@ -53,13 +54,19 @@ export interface CreateWeekPlanDto {
   manualFat?: number;
   manualFiber?: number;
   manualNotes?: string;
-  mealTime?: string;
+  mealTime?: string | null;
   consumed?: boolean;
   plannedDate: string;
   servings?: number;
   type?: WeekPlanType;
   selections?: number[];
 }
+
+export type ManualWeekPlanPatch = Partial<Pick<WeekPlan,
+  "plannedDate" | "mealTime" | "manualTitle" | "manualCalories" |
+  "manualProtein" | "manualCarbs" | "manualFat" | "manualFiber" |
+  "manualNotes" | "consumed"
+>>;
 
 export interface ShoppingItem {
   ingredientId: number;
@@ -69,6 +76,7 @@ export interface ShoppingItem {
   quantityAtHome: number;
   quantityToBuy: number;
   manualQuantity?: number;
+  isDisliked?: boolean;
   // Unidad preferida (ej: "3 dientes" en lugar de "12 g")
   preferredUnit?: string | null;
   preferredQuantity?: number | null;

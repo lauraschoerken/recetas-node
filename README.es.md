@@ -6,6 +6,8 @@ API REST de MealAgenda, desarrollada con TypeScript, Express, Prisma y PostgreSQ
 
 El cliente web se encuentra en [recetas-react](https://github.com/lauraschoerken/recetas-react). Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para conocer el diseño de controladores, servicios, dominio y persistencia.
 
+El [contrato de planificación de comidas](WEEK_PLAN_API.es.md) documenta las correcciones manuales, las importaciones y los reintentos para integraciones externas.
+
 ## Requisitos
 
 - Para la última verificación local se utilizaron Node.js 24.14.1 y npm 11.11.0. El proyecto está pensado para versiones modernas de Node.js con soporte.

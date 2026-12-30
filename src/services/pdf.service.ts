@@ -669,6 +669,25 @@ function countFittingDenseSteps(
   return count;
 }
 
+export function getRecipeHeaderVerticalLayout(
+  titleHeight: number,
+  hasImage: boolean,
+) {
+  const titleTop = 40;
+  const titleBottom = titleTop + titleHeight;
+  const chipsTop = Math.max(80, titleBottom + 14);
+  const chipsBottom = chipsTop + 30;
+  const imageTop = hasImage ? chipsTop + 42 : chipsTop + 8;
+
+  return {
+    titleTop,
+    titleBottom,
+    chipsTop,
+    chipsBottom,
+    imageTop,
+  };
+}
+
 function drawDenseSteps(
   doc: any,
   steps: string[],
@@ -1100,9 +1119,12 @@ async function renderRecipePage(
       lineGap: 1,
     });
     const imageH = recipeImageBuffer ? 140 : 0;
-    const chipsTop = 80;
-    const chipsBottom = chipsTop + 30;
-    const imageTop = recipeImageBuffer ? chipsTop + 42 : chipsTop + 8;
+    const {
+      titleTop,
+      chipsTop,
+      chipsBottom,
+      imageTop,
+    } = getRecipeHeaderVerticalLayout(titleH, Boolean(recipeImageBuffer));
     const imageBottom = recipeImageBuffer ? imageTop + imageH : chipsBottom;
     const descriptionTop = recipeImageBuffer
       ? imageTop + imageH + 18
@@ -1124,7 +1146,7 @@ async function renderRecipePage(
       .font(TITLE_FONT)
       .fontSize(headerTitleSize)
       .fillColor("#ffffff")
-      .text(recipe.title, left + 8, 40, {
+      .text(recipe.title, left + 8, titleTop, {
         width: contentW - 16,
         align: "left",
         lineGap: 1,

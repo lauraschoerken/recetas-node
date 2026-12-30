@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { mediaService } from "./media.service";
 
 const prisma = new PrismaClient();
 
@@ -80,6 +81,7 @@ export class ProductService {
   }
 
   async create(userId: number, data: CreateProductData): Promise<ProductDto> {
+    const localizedImageUrl = await mediaService.localizeOrKeep(data.imageUrl, "products", data.name);
     // Validar nombre duplicado para este usuario
     const existing = await prisma.product.findFirst({
       where: {
@@ -94,7 +96,7 @@ export class ProductService {
     const product = await prisma.product.create({
       data: {
         name: data.name.trim(),
-        imageUrl: data.imageUrl ?? null,
+        imageUrl: localizedImageUrl ?? null,
         status: data.isGlobal ? "GLOBAL" : "PRIVATE",
         createdByUserId: userId,
       },
@@ -131,7 +133,7 @@ export class ProductService {
         };
       }
       const imageUrl = String(row?.imageUrl ?? "").trim();
-      if (!/^https:\/\//i.test(imageUrl)) {
+      if (!/^https:\/\//i.test(imageUrl) && !mediaService.isLocalUrl(imageUrl)) {
         throw {
           httpCode: 400,
           message: `El producto "${name}" necesita imageUrl con una imagen HTTPS pública y directa`,
@@ -166,6 +168,9 @@ export class ProductService {
     if (!product) {
       throw { httpCode: 404, message: "Producto no encontrado" };
     }
+    const localizedImageUrl = data.imageUrl === undefined
+      ? undefined
+      : await mediaService.localizeOrKeep(data.imageUrl, "products", product.name);
 
     // Solo el creador o admin puede editar
     if (product.status === "PRIVATE" && product.createdByUserId !== userId) {
@@ -201,7 +206,7 @@ export class ProductService {
       where: { id },
       data: {
         ...(data.name ? { name: data.name.trim() } : {}),
-        ...(data.imageUrl !== undefined ? { imageUrl: data.imageUrl } : {}),
+        ...(localizedImageUrl !== undefined ? { imageUrl: localizedImageUrl } : {}),
       },
     });
     return updated;
@@ -298,15 +303,18 @@ export class ProductService {
   ) {
     const product = await this.getById(productId, userId);
     if (!product) throw { httpCode: 404, message: "Producto no encontrado" };
+    const localizedImageUrl = data.imageUrl === undefined
+      ? undefined
+      : await mediaService.localizeOrKeep(data.imageUrl, "product-overrides", product.name);
     return prisma.productUserOverride.upsert({
       where: { userId_productId: { userId, productId } },
       create: {
         userId,
         productId,
         name: data.name ?? null,
-        imageUrl: data.imageUrl ?? null,
+        imageUrl: localizedImageUrl ?? null,
       },
-      update: { name: data.name ?? null, imageUrl: data.imageUrl ?? null },
+      update: { name: data.name ?? null, imageUrl: localizedImageUrl ?? null },
     });
   }
 

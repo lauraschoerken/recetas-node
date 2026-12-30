@@ -24,6 +24,7 @@ import { WorkoutController, WorkoutTemplateController } from "./controllers/work
 import { AccessKeyController } from "./controllers/accessKey.controller";
 import { AssistantController } from "./controllers/assistant.controller";
 import { PanelLinkController } from "./controllers/panelLink.controller";
+import { registerMediaRoutes } from "./mediaRoutes";
 
 export function createApp() {
   const app = express();
@@ -57,6 +58,7 @@ export function createApp() {
   app.use(express.json({ limit: bodyLimit }));
   app.use(express.urlencoded({ limit: bodyLimit, extended: true }));
 
+  registerMediaRoutes(app);
   setupSwagger(app);
 
   // Determinar qué controladores usar

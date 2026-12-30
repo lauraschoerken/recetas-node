@@ -97,6 +97,7 @@ export class RecipeController {
     @QueryParam("sortOrder") sortOrder?: string,
     @QueryParam("author") author?: number,
     @QueryParam("hidden") hidden?: string,
+    @QueryParam("favorite") favorite?: string,
   ) {
     const parsedTagIds = tagIds
       ? tagIds
@@ -132,6 +133,7 @@ export class RecipeController {
       sortOrder,
       authorId: author,
       hidden,
+      favorite: favorite === "true",
       userRole: req.userRole,
     });
   }
@@ -168,6 +170,25 @@ export class RecipeController {
       search,
       authorId: author,
     });
+  }
+
+  @Get("/favorites")
+  async getFavorites(
+    @Req() req: AuthRequest,
+    @QueryParam("page") page?: number,
+    @QueryParam("pageSize") pageSize?: number,
+    @QueryParam("search") search?: string,
+  ) {
+    return recipeService.getFavorites(req.userId!, { page, pageSize, search });
+  }
+
+  @Get("/suggestions")
+  async suggestions(
+    @Req() req: AuthRequest,
+    @QueryParam("q") query?: string,
+    @QueryParam("excludeRecipeId") excludeRecipeId?: number,
+  ) {
+    return recipeService.suggestions(query ?? "", req.userId!, excludeRecipeId);
   }
 
   /**
@@ -327,6 +348,29 @@ export class RecipeController {
   async hide(@Param("id") id: number, @Req() req: AuthRequest) {
     await recipeService.hide(id, req.userId!);
     return { success: true };
+  }
+
+  @Post("/:id/favorite")
+  async favorite(@Param("id") id: number, @Req() req: AuthRequest) {
+    await recipeService.favorite(id, req.userId!);
+    return { success: true };
+  }
+
+  @Delete("/:id/favorite")
+  async unfavorite(@Param("id") id: number, @Req() req: AuthRequest) {
+    await recipeService.unfavorite(id, req.userId!);
+    return { success: true };
+  }
+
+  @Post("/:id/fork")
+  @HttpCode(201)
+  async fork(@Param("id") id: number, @Req() req: AuthRequest) {
+    return recipeService.fork(id, req.userId!);
+  }
+
+  @Post("/:id/follow-source")
+  async followSource(@Param("id") id: number, @Req() req: AuthRequest) {
+    return recipeService.followSource(id, req.userId!);
   }
 
   @Delete("/:id/hide")
@@ -533,10 +577,20 @@ export class RecipeController {
     if (!recipes || recipes.length === 0) {
       throw { httpCode: 400, message: "recipes es requerido" };
     }
-    return recipeService.importFromJson(
-      recipes,
-      req.userId!,
-      body.ingredientResolutions ?? {},
-    );
+    try {
+      return await recipeService.importFromJson(
+        recipes,
+        req.userId!,
+        body.ingredientResolutions ?? {},
+      );
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "";
+      const message = /prisma\.|unique constraint|invalid `prisma/i.test(
+        rawMessage,
+      )
+        ? "No se pudo importar el JSON por un conflicto de datos. Revisa los ingredientes seleccionados."
+        : rawMessage || "No se pudo importar el JSON.";
+      throw { httpCode: 400, message };
+    }
   }
 }

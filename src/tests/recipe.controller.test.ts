@@ -86,6 +86,27 @@ describe("Recipe Controller", () => {
     });
   });
 
+  describe("POST /api/recipes/import/json", () => {
+    it("returns the actionable import error instead of a generic 500 message", async () => {
+      const res = await request(app)
+        .post("/api/recipes/import/json")
+        .set("Authorization", `Bearer ${testUser.token}`)
+        .send({
+          recipes: [
+            {
+              title: `Importación inválida ${Date.now()}`,
+              difficulty: "imposible",
+              ingredients: [],
+            },
+          ],
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/easy, medium o hard/i);
+      expect(res.body.error).not.toMatch(/Inténtalo de nuevo/i);
+    });
+  });
+
   describe("GET /api/recipes/:id", () => {
     let recipeId: number;
 
@@ -151,6 +172,84 @@ describe("Recipe Controller", () => {
       expect(res.status).toBe(200);
       expect(res.body.title).toBe("Updated Recipe Title");
       expect(res.body.servings).toBe(6);
+    });
+
+    it("publishes nested recipes owned by the same user recursively", async () => {
+      const timestamp = Date.now();
+      const grandchild = await request(app)
+        .post("/api/recipes")
+        .set("Authorization", `Bearer ${testUser.token}`)
+        .send({
+          title: `Nested sauce ${timestamp}`,
+          isPublic: false,
+          ingredients: [
+            { name: `nested_sauce_${timestamp}`, quantity: 50, unit: "g" },
+          ],
+        });
+      expect(grandchild.status).toBe(201);
+
+      const child = await request(app)
+        .post("/api/recipes")
+        .set("Authorization", `Bearer ${testUser.token}`)
+        .send({
+          title: `Nested pasta ${timestamp}`,
+          isPublic: false,
+          ingredients: [
+            { name: `nested_pasta_${timestamp}`, quantity: 100, unit: "g" },
+          ],
+          components: [
+            {
+              name: "Sauce",
+              options: [
+                {
+                  name: "Homemade sauce",
+                  recipeId: grandchild.body.id,
+                  isDefault: true,
+                },
+              ],
+            },
+          ],
+        });
+      expect(child.status).toBe(201);
+
+      const parent = await request(app)
+        .post("/api/recipes")
+        .set("Authorization", `Bearer ${testUser.token}`)
+        .send({
+          title: `Nested lasagna ${timestamp}`,
+          isPublic: false,
+          ingredients: [
+            { name: `nested_cheese_${timestamp}`, quantity: 80, unit: "g" },
+          ],
+          components: [
+            {
+              name: "Pasta",
+              options: [
+                {
+                  name: "Homemade pasta",
+                  recipeId: child.body.id,
+                  isDefault: true,
+                },
+              ],
+            },
+          ],
+        });
+      expect(parent.status).toBe(201);
+
+      const publish = await request(app)
+        .put(`/api/recipes/${parent.body.id}`)
+        .set("Authorization", `Bearer ${testUser.token}`)
+        .send({ isPublic: true });
+
+      expect(publish.status).toBe(200);
+      const published = await prisma.recipe.findMany({
+        where: {
+          id: { in: [parent.body.id, child.body.id, grandchild.body.id] },
+        },
+        select: { id: true, isPublic: true },
+      });
+      expect(published).toHaveLength(3);
+      expect(published.every((recipe) => recipe.isPublic)).toBe(true);
     });
 
     it("should return 404 for non-existent recipe", async () => {
@@ -272,7 +371,8 @@ describe("Recipe Controller", () => {
         .set("Authorization", `Bearer ${admin.token}`);
 
       expect(res.status).toBe(204);
-      expect(await prisma.recipe.findUnique({ where: { id: privateRecipeId } })).toBeNull();
+      // Borrar archiva: quien la seguía conserva su copia y deja de verse.
+      expect((await prisma.recipe.findUnique({ where: { id: privateRecipeId } }))?.status).toBe("ARCHIVED");
     });
   });
 });
