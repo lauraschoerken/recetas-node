@@ -56,7 +56,9 @@ export class PdfController {
   async exportRecipe(@Param("id") id: number, @Req() req: AuthRequest) {
     try {
       const recipe = await pdfService.getRecipeDataForPdf(id, req.userId!);
-      const html = pdfService.generatePdfHtml(recipe);
+      const html = pdfService.generatePdfHtml(
+        await pdfService.embedStoredImage(recipe),
+      );
       return { html, recipe: { id: recipe.id, title: recipe.title } };
     } catch (e: any) {
       throw { httpCode: 404, message: e.message };

@@ -92,6 +92,52 @@ describe("Recipe images", () => {
     expect(saved.body.imageUrl).toMatch(/^\/recipe-images\/users\/.+\/[0-9a-f]{16}\.webp\?exp=/);
   });
 
+  const createRecipe = async (body: Record<string, unknown>) =>
+    (await request(app).post("/api/recipes").set(auth()).send({ title: `Export ${Math.random()}`, servings: 2, ingredients: [{ name: "Ingrediente de prueba", quantity: 1, unit: "g" }], ...body }))
+      .body;
+  const idOf = (body: any) => { if (!body.id) throw new Error(JSON.stringify(body)); return body.id as number; };
+  const pdfOf = async (id: number) =>
+    (
+      await request(app)
+        .post(`/api/pdf/recipe/${id}/pdf`)
+        .set(auth())
+        .send({})
+        .buffer(true)
+        .parse((res, done) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => done(null, Buffer.concat(chunks)));
+        })
+    ).body.toString("latin1") as string;
+
+  it("puts an uploaded photo in the exported PDF", async () => {
+    const id = idOf(await createRecipe({ imageUrl: await upload() }));
+
+    expect(await pdfOf(id)).toContain("/Subtype /Image");
+  });
+
+  it("embeds an uploaded photo in the exported HTML", async () => {
+    const id = idOf(await createRecipe({ imageUrl: await upload() }));
+    const res = await request(app).get(`/api/pdf/recipe/${id}`).set(auth());
+
+    expect(res.body.html).toContain('<img src="data:image/jpeg;base64,');
+  });
+
+  it("reads a server photo written in the description only when its link is signed", async () => {
+    // La descripción solo admite imágenes con dirección completa.
+    process.env.MEDIA_PUBLIC_BASE_URL = "http://media.invalid/recipe-images";
+    try {
+      const signed = await upload();
+      const withSigned = idOf(await createRecipe({ description: `![plato](${signed})` }));
+      const unsigned = idOf(await createRecipe({ description: `![plato](${signed.split("?")[0]})` }));
+
+      expect(await pdfOf(withSigned)).toContain("/Subtype /Image");
+      expect(await pdfOf(unsigned)).not.toContain("/Subtype /Image");
+    } finally {
+      delete process.env.MEDIA_PUBLIC_BASE_URL;
+    }
+  });
+
   it("refuses external images that point inside the network", () => {
     for (const address of ["::ffff:127.0.0.1", "::ffff:192.168.0.32", "100.64.0.1", "127.0.0.1"]) {
       expect([address, mediaService.isPrivateAddress(address)]).toEqual([address, true]);

@@ -1,5 +1,9 @@
 import { PrismaClient } from "@prisma/client";
+import path from "path";
 import PDFDocument from "pdfkit";
+import sharp from "sharp";
+import { mediaService } from "./media.service";
+import { isMediaUrl, validSignature } from "../utils/mediaLinks";
 
 const prisma = new PrismaClient();
 
@@ -421,7 +425,7 @@ async function renderMarkdownDescriptionPages(
       const block = blocks[blockIndex];
 
       if (block.type === "image") {
-        const imageBuffer = await fetchImageBuffer(block.url);
+        const imageBuffer = await fetchImageBuffer(block.url, true);
         if (!imageBuffer) {
           blockIndex += 1;
           continue;
@@ -555,8 +559,40 @@ async function renderMarkdownDescriptionPages(
   }
 }
 
-async function fetchImageBuffer(url: string): Promise<Buffer | null> {
+/** pdfkit solo entiende JPEG y PNG; las fotos guardadas son WebP. */
+async function asJpeg(input: Buffer | string): Promise<Buffer> {
+  return sharp(input, { limitInputPixels: 50_000_000 })
+    .rotate()
+    .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
+    .flatten({ background: "#ffffff" })
+    .jpeg({ quality: 88 })
+    .toBuffer();
+}
+
+/** Foto del propio servidor, leída del disco. */
+async function storedImage(url: string): Promise<Buffer | null> {
+  const route = url.split("?")[0];
+  const relative = decodeURIComponent(
+    route.slice(route.indexOf("/recipe-images/") + "/recipe-images/".length),
+  );
+  const source = path.resolve(mediaService.rootPath, relative);
+  if (!source.startsWith(mediaService.rootPath + path.sep)) return null;
+  return asJpeg(source);
+}
+
+/** En un texto Markdown cualquiera puede escribir una ruta: solo vale firmada. */
+function isSignedMediaUrl(url: string): boolean {
+  const [route, query = ""] = url.split("?");
+  const params = new URLSearchParams(query);
+  const relative = route.slice(route.indexOf("/recipe-images/") + "/recipe-images/".length);
+  return validSignature(decodeURIComponent(relative), params.get("exp"), params.get("sig"));
+}
+
+async function fetchImageBuffer(url: string, fromText = false): Promise<Buffer | null> {
   try {
+    if (url && isMediaUrl(url)) {
+      return fromText && !isSignedMediaUrl(url) ? null : await storedImage(url);
+    }
     if (!url || !url.startsWith("http")) return null;
     const res = await fetch(url, {
       signal: AbortSignal.timeout(12000),
@@ -568,7 +604,7 @@ async function fetchImageBuffer(url: string): Promise<Buffer | null> {
     if (!res.ok) return null;
     const ct = res.headers.get("content-type") ?? "";
     if (!ct.startsWith("image/")) return null;
-    return Buffer.from(await res.arrayBuffer());
+    return await asJpeg(Buffer.from(await res.arrayBuffer()));
   } catch {
     return null;
   }
@@ -1364,7 +1400,7 @@ async function renderRecipePage(
       const block = descriptionBlocks[index];
 
       if (block.type === "image") {
-        const imageBuffer = await fetchImageBuffer(block.url);
+        const imageBuffer = await fetchImageBuffer(block.url, true);
         if (!imageBuffer) {
           const fallbackText = block.alt
             ? `${block.alt}\n${block.url}`
@@ -1881,6 +1917,16 @@ export const pdfService = {
       doc.on("error", reject);
     });
     return appendMetadataToBuffer(combinedBuffer, options.importPayload);
+  },
+
+  /** El HTML se abre fuera de la aplicación: la foto del servidor va dentro. */
+  async embedStoredImage<T extends { imageUrl?: string | null }>(recipe: T): Promise<T> {
+    if (!recipe.imageUrl || !isMediaUrl(recipe.imageUrl)) return recipe;
+    const image = await fetchImageBuffer(recipe.imageUrl);
+    return {
+      ...recipe,
+      imageUrl: image ? `data:image/jpeg;base64,${image.toString("base64")}` : null,
+    };
   },
 
   generatePdfHtml(recipe: any): string {

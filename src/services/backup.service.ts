@@ -5,6 +5,29 @@ const prisma = new PrismaClient();
 
 const IMPORT_TRANSACTION = { maxWait: 10_000, timeout: 5 * 60_000 };
 
+class ReviewRollback extends Error {
+  constructor(readonly report: unknown) {
+    super("review");
+  }
+}
+
+/** «Revisar» recorre la importación entera y la deshace: informa sin guardar nada. */
+async function runImport<T>(
+  mode: "overwrite" | "keep" | "review",
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const report = await work(tx);
+      if (mode === "review") throw new ReviewRollback(report);
+      return report;
+    }, IMPORT_TRANSACTION);
+  } catch (error) {
+    if (error instanceof ReviewRollback) return error.report as T;
+    throw error;
+  }
+}
+
 /** Ingrediente con ese nombre que la persona puede usar: público o suyo. */
 const ingredientForUser = (name: string, userId: number) => ({
   name,
@@ -441,9 +464,8 @@ export const backupService = {
     mode: "overwrite" | "keep" | "review",
     userRole?: string,
   ) {
-    return prisma.$transaction(
-      (tx) => this.importDataIn(tx, jsonData, userId, mode, userRole),
-      IMPORT_TRANSACTION,
+    return runImport(mode, (tx) =>
+      this.importDataIn(tx, jsonData, userId, mode, userRole),
     );
   },
 
@@ -1431,10 +1453,7 @@ export const backupService = {
         "El archivo no es una copia global completa. No se ha cambiado nada",
       );
     }
-    return prisma.$transaction(
-      (tx) => this.importGlobalIn(tx, data, mode),
-      IMPORT_TRANSACTION,
-    );
+    return runImport(mode, (tx) => this.importGlobalIn(tx, data, mode));
   },
 
   async importGlobalIn(
