@@ -93,7 +93,7 @@ export class InstanceBackupService {
     return {
       available: this.available,
       enabled: settings.enabled,
-      running: this.available && fs.existsSync(this.file(".lock")),
+      running: this.available && (await this.lockState()) === "held",
       hourUtc: HOUR_UTC,
       keep: KEEP,
       copies: count,
@@ -122,10 +122,24 @@ export class InstanceBackupService {
     await this.run(now).catch((error) => console.error("Copia de seguridad fallida:", error.message));
   }
 
+  /** Un bloqueo antiguo es el resto de una copia cortada por un reinicio. */
+  private async lockState(): Promise<"free" | "held" | "stale"> {
+    const stat = await fs.promises.stat(this.file(".lock")).catch(() => null);
+    if (!stat) return "free";
+    return Date.now() - stat.mtimeMs > STALE_LOCK_MS ? "stale" : "held";
+  }
+
+  private async clearInterrupted() {
+    for (const name of await fs.promises.readdir(this.base)) {
+      if (name === ".lock" || name.startsWith(".staging-")) {
+        await fs.promises.rm(this.file(name), { recursive: true, force: true });
+      }
+    }
+  }
+
   private async lock() {
     const file = this.file(".lock");
-    const stat = await fs.promises.stat(file).catch(() => null);
-    if (stat && Date.now() - stat.mtimeMs > STALE_LOCK_MS) await fs.promises.rm(file, { force: true });
+    if ((await this.lockState()) === "stale") await this.clearInterrupted();
     try {
       // Exclusivo en el volumen: vale también entre varias réplicas.
       await fs.promises.writeFile(file, String(process.pid), { flag: "wx" });

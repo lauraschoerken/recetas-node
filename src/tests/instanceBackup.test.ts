@@ -90,6 +90,20 @@ describe("Instance backup", () => {
     await first;
   });
 
+  it("recovers from a copy interrupted by a restart", async () => {
+    await service.setEnabled(true);
+    fs.writeFileSync(path.join(base, ".lock"), "999");
+    fs.mkdirSync(path.join(base, ".staging-2026-01-01T03-00-00Z"));
+    const sevenHoursAgo = new Date(Date.now() - 7 * 3_600_000);
+    fs.utimesSync(path.join(base, ".lock"), sevenHoursAgo, sevenHoursAgo);
+
+    expect((await service.status()).running).toBe(false);
+    await service.tick(at(2));
+
+    expect(backups()).toHaveLength(1);
+    expect(fs.readdirSync(base).filter((name) => name.startsWith("."))).toEqual([]);
+  });
+
   it("reports itself unavailable without a destination", async () => {
     const none = new InstanceBackupService("", media, async () => undefined);
 
