@@ -12,12 +12,19 @@ import {
   UseBefore,
   HttpCode,
 } from "routing-controllers";
-import { adminService } from "../services";
+import { adminService, externalFoodService, mediaService } from "../services";
+import { ExternalFoodCandidate, ExternalFoodSource } from "../services/externalFood.service";
+import { searchSupermarketPrices } from "../services/supermarketPrice.service";
 import { authMiddleware, adminMiddleware, AuthRequest } from "../middlewares";
 
 @JsonController("/admin")
 @UseBefore(authMiddleware, adminMiddleware)
 export class AdminController {
+  @Post("/supermarket-prices/search")
+  async searchSupermarketPrices(@Body() body?: { query?: string }) {
+    return searchSupermarketPrices(body?.query);
+  }
+
   /**
    * @swagger
    * /api/admin/users:
@@ -112,6 +119,33 @@ export class AdminController {
   @Get("/ingredients/pending")
   async getPendingIngredients() {
     return adminService.getPendingIngredients();
+  }
+
+  @Get("/ingredients/external/search")
+  async searchExternalIngredients(
+    // Keep this as a primitive at runtime. routing-controllers tries to JSON
+    // parse union/type-alias query parameters before invoking the handler.
+    @QueryParam("source") source: string,
+    @QueryParam("q") query: string,
+  ) {
+    if (!(["USDA", "OPEN_FOOD_FACTS"] as string[]).includes(source)) {
+      throw { httpCode: 400, message: "Fuente externa no válida" };
+    }
+    return externalFoodService.search(source as ExternalFoodSource, query || "");
+  }
+
+  @Post("/ingredients/external/import")
+  @HttpCode(201)
+  async importExternalIngredient(
+    @Body() candidate: ExternalFoodCandidate,
+    @Req() req: AuthRequest,
+  ) {
+    return externalFoodService.importCandidate(candidate, req.userId!);
+  }
+
+  @Post("/media/sync")
+  async syncMedia() {
+    return mediaService.syncDatabaseImages();
   }
 
   /**

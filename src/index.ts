@@ -22,6 +22,7 @@ import { BackupController } from "./controllers/backup.controller";
 import { PdfController } from "./controllers/pdf.controller";
 import { ProductController } from "./controllers/product.controller";
 import { WorkoutController, WorkoutTemplateController } from "./controllers/workout.controller";
+import { registerMediaRoutes } from "./mediaRoutes";
 
 dotenv.config();
 
@@ -55,6 +56,8 @@ app.use(
 );
 app.use(express.json({ limit: bodyLimit }));
 app.use(express.urlencoded({ limit: bodyLimit, extended: true }));
+
+registerMediaRoutes(app);
 
 setupSwagger(app);
 

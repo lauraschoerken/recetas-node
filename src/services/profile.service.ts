@@ -1,4 +1,6 @@
 import { PrismaClient } from '@prisma/client';
+import { mediaService } from './media.service';
+import { weekPlanBoundary } from '../utils/weekPlanContract';
 
 const prisma = new PrismaClient();
 
@@ -258,10 +260,13 @@ class ProfileService {
 
   async updateProfile(userId: number, data: Partial<UserProfile>): Promise<UserProfile> {
     validateUserProfile(data);
+    const localizedImageUrl = data.imageUrl === undefined
+      ? undefined
+      : await mediaService.localizeOrKeep(data.imageUrl, 'users');
     const user = await prisma.user.update({
       where: { id: userId },
       data: {
-        imageUrl: data.imageUrl,
+        imageUrl: localizedImageUrl,
         weight: data.weight,
         height: data.height,
         birthDate: data.birthDate ? new Date(`${data.birthDate}T00:00:00.000Z`) : undefined,
@@ -362,6 +367,10 @@ class ProfileService {
   }
 
   private async getDayNutrition(userId: number, date: Date): Promise<DailyNutrition> {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    const dayKey = `${year}-${month}-${day}`;
     const startOfDay = new Date(date);
     startOfDay.setHours(0, 0, 0, 0);
     const endOfDay = new Date(date);
@@ -372,8 +381,8 @@ class ProfileService {
         userId,
         type: 'meal',
         plannedDate: {
-          gte: startOfDay,
-          lte: endOfDay
+          gte: weekPlanBoundary(dayKey, false),
+          lte: weekPlanBoundary(dayKey, true)
         }
       },
       include: {
@@ -521,12 +530,8 @@ class ProfileService {
       }
     }
 
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    
     return {
-      date: `${year}-${month}-${day}`,
+      date: dayKey,
       calories: Math.round(calories),
       protein: Math.round(protein),
       carbs: Math.round(carbs),

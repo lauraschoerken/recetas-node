@@ -33,6 +33,7 @@ model User {
   recipeCardStyle   String?                 // "minimal" | "visual"
   recipes        Recipe[]
   weekPlans      WeekPlan[]
+  weekPlanRequests WeekPlanRequest[]
   workouts       Workout[]
   workoutTemplates WorkoutTemplate[]
   homeItems      HomeItem[]
@@ -70,6 +71,9 @@ model User {
   reviewedProductProposals  ProductProposal[]                 @relation("ProductProposalReviewer")
   hiddenProducts            ProductUserHide[]
   hiddenRecipes             RecipeUserHide[]
+  favoriteRecipes           RecipeFavorite[]
+  dislikedIngredients         IngredientDislike[]
+  dislikedProducts            ProductDislike[]
 }
 
 model Workout {
@@ -158,9 +162,18 @@ model Recipe {
   difficulty     String?
   servings       Int                      @default(4)
   isPublic       Boolean                  @default(false)
+  status         String                   @default("ACTIVE") // "ACTIVE" | "ARCHIVED"
+  archivedAt     DateTime?
   createdAt      DateTime                 @default(now())
   updatedAt      DateTime                 @updatedAt
   userId         Int
+  sourceRecipeId Int?
+  sourceRevisionId Int?
+  sourceTitleSnapshot String?
+  sourceAuthorSnapshot String?
+  sourceUpdateAvailable Boolean             @default(false)
+  sourceChangeReason String?
+  sourceChangedAt DateTime?
   // Macros manuales (sobrescriben el cálculo automático si están definidos)
   customCalories Float?
   customProtein  Float?
@@ -169,6 +182,9 @@ model Recipe {
   customFiber    Float?
   defaultLocation String?
   user           User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceRecipe   Recipe?                  @relation("RecipeForks", fields: [sourceRecipeId], references: [id], onDelete: SetNull)
+  forks          Recipe[]                 @relation("RecipeForks")
+  sourceRevision RecipeRevision?          @relation("ForkSourceRevision", fields: [sourceRevisionId], references: [id], onDelete: SetNull)
   ingredients    RecipeIngredient[]
   components     RecipeComponent[]
   weekPlans      WeekPlan[]
@@ -176,6 +192,39 @@ model Recipe {
   usedInOptions  RecipeComponentOption[]  @relation("OptionRecipe")
   minThresholds  RecipeMinThreshold[]
   hiddenByUsers  RecipeUserHide[]
+  favorites      RecipeFavorite[]
+  revisions      RecipeRevision[]         @relation("RecipeRevisions")
+
+  @@index([status, isPublic])
+  @@index([sourceRecipeId])
+}
+
+// Una revisión es una instantánea inmutable. Las recetas compuestas y las
+// copias personales apuntan a una revisión para no romperse si cambia el origen.
+model RecipeRevision {
+  id          Int       @id @default(autoincrement())
+  recipeId    Int
+  version     Int
+  snapshot    Json
+  createdAt   DateTime  @default(now())
+  recipe      Recipe    @relation("RecipeRevisions", fields: [recipeId], references: [id], onDelete: Cascade)
+  forkedRecipes Recipe[] @relation("ForkSourceRevision")
+  componentOptions RecipeComponentOption[] @relation("OptionPinnedRevision")
+
+  @@unique([recipeId, version])
+  @@index([recipeId, createdAt])
+}
+
+model RecipeFavorite {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  recipeId  Int
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recipe    Recipe   @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, recipeId])
+  @@index([recipeId])
 }
 
 // Recetas públicas que cada usuario ha decidido ocultar de su biblioteca.
@@ -214,8 +263,11 @@ model RecipeComponentOption {
   quantity        Float?
   unit            String?
   recipeServings  Float?
+  pinnedRevisionId Int?
+  recipeSnapshot   Json?
   component       RecipeComponent        @relation(fields: [componentId], references: [id], onDelete: Cascade)
   recipe          Recipe?                @relation("OptionRecipe", fields: [recipeId], references: [id], onDelete: SetNull)
+  pinnedRevision  RecipeRevision?        @relation("OptionPinnedRevision", fields: [pinnedRevisionId], references: [id], onDelete: SetNull)
   ingredient      Ingredient?            @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
   variant         IngredientVariant?     @relation("OptionPurchaseVariant", fields: [variantId], references: [id], onDelete: SetNull)
   cookedVariant   IngredientVariant?     @relation("OptionCookedVariant", fields: [cookedVariantId], references: [id], onDelete: SetNull)
@@ -235,6 +287,10 @@ model Ingredient {
   updatedAt       DateTime                 @updatedAt
   reviewedAt      DateTime?
   reviewedByUserId Int?
+  externalSource  String?
+  externalId      String?
+  externalImportedAt DateTime?
+  externalPayloadHash String?
   createdBy       User?                   @relation("UserCreatedIngredients", fields: [createdByUserId], references: [id], onDelete: SetNull)
   recipes         RecipeIngredient[]
   componentOptions RecipeComponentOption[]
@@ -252,7 +308,10 @@ model Ingredient {
   proposals              IngredientProposal[]
   storeItems             UserStoreIngredient[]
   shoppingOverrides      ShoppingOverride[]
+  dislikedByUsers        IngredientDislike[]
   auditLogs              IngredientAuditLog[]
+
+  @@unique([externalSource, externalId])
 }
 
 model IngredientAuditLog {
@@ -316,16 +375,19 @@ model RecipeIngredient {
   ingredientId    Int
   variantId       Int?
   cookedVariantId Int?
+  sortOrder       Int                @default(0)
+  purpose         String?
   recipe          Recipe             @relation(fields: [recipeId], references: [id], onDelete: Cascade)
   ingredient      Ingredient         @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
   variant         IngredientVariant? @relation("IngredientPurchaseVariant", fields: [variantId], references: [id], onDelete: SetNull)
   cookedVariant   IngredientVariant? @relation("IngredientCookedVariant", fields: [cookedVariantId], references: [id], onDelete: SetNull)
 
-  @@unique([recipeId, ingredientId])
+  @@index([recipeId, ingredientId])
 }
 
 model WeekPlan {
   id            Int                 @id @default(autoincrement())
+  version       Int                 @default(1)
   plannedDate   DateTime
   servings      Float               @default(4)
   type          String              @default("meal")
@@ -333,6 +395,7 @@ model WeekPlan {
   consumed      Boolean             @default(false)
   userId        Int
   recipeId      Int?
+  recipeSnapshot Json?
   ingredientId  Int?
   ingredientQty Float?
   ingredientUnit String?
@@ -345,11 +408,23 @@ model WeekPlan {
   manualNotes   String?
   mealTime      String?
   user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  recipe        Recipe?             @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  recipe        Recipe?             @relation(fields: [recipeId], references: [id], onDelete: SetNull)
   ingredient    Ingredient?         @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
   selections    WeekPlanSelection[]
   shoppingItems ShoppingItem[]
   createdAt     DateTime            @default(now())
+}
+
+model WeekPlanRequest {
+  userId      Int
+  operation   String
+  key         String
+  fingerprint String
+  entryIds    Int[]    @default([])
+  createdAt   DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, operation, key])
 }
 
 model WeekPlanSelection {
@@ -414,6 +489,19 @@ model ShoppingOverride {
   ingredient   Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
 
   @@unique([userId, ingredientId])
+}
+
+model IngredientDislike {
+  id           Int        @id @default(autoincrement())
+  userId       Int
+  ingredientId Int
+  note         String?
+  createdAt    DateTime   @default(now())
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, ingredientId])
+  @@index([ingredientId])
 }
 
 // ── Household (sharing) ──
@@ -690,6 +778,7 @@ model Product {
   overrides       ProductUserOverride[]
   proposals       ProductProposal[]
   hiddenByUsers   ProductUserHide[]
+  dislikedByUsers    ProductDislike[]
 }
 
 model ProductMinThreshold {
@@ -743,6 +832,19 @@ model ProductUserHide {
   product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
 
   @@unique([userId, productId])
+}
+
+model ProductDislike {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  productId Int
+  note      String?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, productId])
+  @@index([productId])
 }
 
 // ── Propuestas de cambio en productos (para revisión de admin) ──

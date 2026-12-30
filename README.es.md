@@ -6,6 +6,8 @@ API REST de MealAgenda, desarrollada con TypeScript, Express, Prisma y PostgreSQ
 
 El cliente web se encuentra en [recetas-react](https://github.com/lauraschoerken/recetas-react). Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para conocer el diseño de controladores, servicios, dominio y persistencia.
 
+El [contrato de planificación de comidas](WEEK_PLAN_API.es.md) documenta las correcciones manuales, las importaciones y los reintentos para integraciones externas.
+
 ## Requisitos
 
 - Para la última verificación local se utilizaron Node.js 24.14.1 y npm 11.11.0. El proyecto está pensado para versiones modernas de Node.js con soporte.
@@ -34,6 +36,7 @@ Copia `.env.example` como `.env` y sustituye sus valores de ejemplo. No subas `.
 | --- | --- | --- |
 | `DATABASE_URL` | Sí | Conexión PostgreSQL utilizada por Prisma. Las bases de desarrollo y tests deben ser distintas. |
 | `JWT_SECRET` | Sí | Secreto privado y de alta entropía utilizado para firmar tokens de autenticación. |
+| `JWT_EXPIRES_IN` | No | Duración del JWT de autenticación en formato `jsonwebtoken`/`ms`, por ejemplo `12h`, `7d` o `90d`; por defecto `7d`. Solo afecta a tokens emitidos después del cambio. |
 | `PORT` | No | Puerto HTTP; por defecto `3001`. |
 | `CORS_ALLOWED_ORIGINS` | Despliegue | Orígenes de navegador permitidos por CORS, separados por comas. Si se omite se usan orígenes locales de respaldo. |
 | `JSON_BODY_LIMIT` | No | Límite de JSON/importaciones de Express; por defecto `10mb`. |

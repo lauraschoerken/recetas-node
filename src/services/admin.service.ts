@@ -1002,6 +1002,7 @@ export class AdminService {
           ["IngredientTagAssignment", 's."tagId" = t."tagId" AND s."userId" IS NOT DISTINCT FROM t."userId"'],
           ["IngredientTagHidden", 's."userId" = t."userId" AND s."tagId" = t."tagId"'],
           ["UserStoreIngredient", 's."storeId" = t."storeId" AND s."userId" = t."userId"'],
+          ["IngredientDislike", 's."userId" = t."userId"'],
         ];
         for (const [table, match] of dedupeTables) {
           await tx.$executeRawUnsafe(`DELETE FROM "${table}" s WHERE s."ingredientId" = $1 AND EXISTS (SELECT 1 FROM "${table}" t WHERE t."ingredientId" = $2 AND ${match})`, sourceId, targetId);

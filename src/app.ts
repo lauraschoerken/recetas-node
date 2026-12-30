@@ -20,6 +20,7 @@ import { TestController } from "./controllers/test.controller";
 import { ProductController } from "./controllers/product.controller";
 import { ProfileController } from "./controllers/profile.controller";
 import { WorkoutController, WorkoutTemplateController } from "./controllers/workout.controller";
+import { registerMediaRoutes } from "./mediaRoutes";
 
 export function createApp() {
   const app = express();
@@ -52,6 +53,8 @@ export function createApp() {
   );
   app.use(express.json({ limit: bodyLimit }));
   app.use(express.urlencoded({ limit: bodyLimit, extended: true }));
+
+  registerMediaRoutes(app);
 
   // Determinar qué controladores usar
   const controllers: any[] = [

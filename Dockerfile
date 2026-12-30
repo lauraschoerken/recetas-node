@@ -29,6 +29,10 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/prisma ./prisma
 COPY package*.json ./
 
+ENV RECIPE_IMAGES_PATH=/app/recipe-images
+RUN mkdir -p /app/recipe-images
+VOLUME ["/app/recipe-images"]
+
 EXPOSE 3001
 
 # Ejecutar migraciones pendientes y arrancar el servidor

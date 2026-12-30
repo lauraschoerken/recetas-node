@@ -3,12 +3,41 @@ import {
   ShoppingItem,
   WeekPlanWithDetails,
   CreateWeekPlanDto,
+  ManualWeekPlanPatch,
 } from "../domain";
+import { Prisma } from "@prisma/client";
 import { alertService } from "./alert.service";
+import { visibleIngredientWhere } from "../utils/ingredientVisibility";
+import { isCalendarDay, weekPlanDay, weekPlanFingerprint } from "../utils/weekPlanContract";
 
 const prisma = new PrismaClient();
 
 export class ShoppingService {
+  private async getRecipeSnapshot(recipeId: number, prisma: Prisma.TransactionClient) {
+    const revision = await prisma.recipeRevision.findFirst({
+      where: { recipeId },
+      orderBy: { version: "desc" },
+      select: { snapshot: true },
+    });
+    if (revision) return revision.snapshot;
+    const recipe = await prisma.recipe.findUnique({
+      where: { id: recipeId },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        imageUrl: true,
+        servings: true,
+        customCalories: true,
+        customProtein: true,
+        customCarbs: true,
+        customFat: true,
+        customFiber: true,
+      },
+    });
+    return recipe;
+  }
+
   private weekPlanInclude = {
     ingredient: {
       include: {
@@ -149,7 +178,7 @@ export class ShoppingService {
         },
       },
       include: this.weekPlanInclude,
-      orderBy: { plannedDate: "asc" },
+      orderBy: [{ plannedDate: "asc" }, { id: "asc" }],
     });
 
     return plans.map((plan) => this.mapWeekPlanWithDetails(plan));
@@ -158,6 +187,65 @@ export class ShoppingService {
   async addToWeekPlan(
     data: CreateWeekPlanDto,
     userId: number,
+    key?: string,
+  ) {
+    return this.writeWeekPlan(
+      userId, "create", key, data,
+      (tx) => this.createWeekPlanEntry(data, userId, tx),
+      (entry) => [entry.id], ([entry]) => entry,
+    );
+  }
+
+  private async writeWeekPlan<T>(
+    userId: number,
+    operation: "create" | "import",
+    key: string | undefined,
+    input: unknown,
+    write: (tx: Prisma.TransactionClient) => Promise<T>,
+    getEntryIds: (result: T) => number[],
+    replay: (entries: WeekPlanWithDetails[]) => T,
+  ): Promise<T> {
+    return prisma.$transaction(async (tx) => {
+      if (key === undefined) return write(tx);
+
+      const identity = { userId, operation, key };
+      const fingerprint = weekPlanFingerprint(input);
+      // An insertion for the same key waits for the competing transaction.
+      const claim = await tx.weekPlanRequest.createMany({
+        data: { ...identity, fingerprint },
+        skipDuplicates: true,
+      });
+      if (!claim.count) {
+        const previous = await tx.weekPlanRequest.findUniqueOrThrow({
+          where: { userId_operation_key: identity },
+        });
+        if (previous.fingerprint !== fingerprint) {
+          throw { httpCode: 409, message: "Idempotency-Key ya se usó con otros datos" };
+        }
+        const plans = await tx.weekPlan.findMany({
+          where: { userId, id: { in: previous.entryIds } },
+          include: this.weekPlanInclude,
+        });
+        const plansById = new Map(plans.map((plan) => [plan.id, plan]));
+        if (plansById.size !== previous.entryIds.length) {
+          throw { httpCode: 410, message: "La operación ya se guardó y alguna entrada fue eliminada" };
+        }
+        return replay(previous.entryIds.map((id) => this.mapWeekPlanWithDetails(plansById.get(id)!)));
+      }
+
+      const result = await write(tx);
+      await tx.weekPlanRequest.update({
+        where: { userId_operation_key: identity },
+        data: { entryIds: getEntryIds(result) },
+      });
+      return result;
+    }, { timeout: 30_000, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+  }
+
+  private async createWeekPlanEntry(
+    data: CreateWeekPlanDto,
+    userId: number,
+    prisma: Prisma.TransactionClient,
   ): Promise<
     WeekPlanWithDetails & {
       autoPrepsCreated?: {
@@ -167,7 +255,7 @@ export class ShoppingService {
       }[];
     }
   > {
-    const plannedDate = new Date(data.plannedDate + "T12:00:00");
+    const plannedDate = weekPlanDay(data.plannedDate);
 
     // --- Manual entry (no recipe or ingredient required) ---
     if (data.manualTitle?.trim() && !data.recipeId && !data.ingredientId) {
@@ -194,11 +282,11 @@ export class ShoppingService {
 
     // --- Ingredient-only entry (no recipe) ---
     if (data.ingredientId && !data.recipeId) {
-      const ingredient = await prisma.ingredient.findUnique({
-        where: { id: data.ingredientId },
+      const ingredient = await prisma.ingredient.findFirst({
+        where: { id: data.ingredientId, ...visibleIngredientWhere(userId) },
       });
       if (!ingredient) {
-        throw new Error("Ingrediente no encontrado");
+        throw { httpCode: 404, message: "Ingrediente no encontrado" };
       }
 
       const plan = await prisma.weekPlan.create({
@@ -242,11 +330,18 @@ export class ShoppingService {
     });
 
     if (!recipe) {
-      throw new Error("Receta no encontrada");
+      throw { httpCode: 404, message: "Receta no encontrada" };
+    }
+
+    if (data.selections?.length) {
+      await this.validatePlanSelections(
+        recipe.id, data.selections, recipe.components.flatMap((component) => component.options), prisma,
+      );
     }
 
     const requestedServings = data.servings || recipe.servings;
     const planType = data.type || "meal";
+    const recipeSnapshot = await this.getRecipeSnapshot(data.recipeId, prisma);
 
     const plan = await prisma.weekPlan.create({
       data: {
@@ -255,6 +350,7 @@ export class ShoppingService {
         type: planType,
         userId,
         recipeId: data.recipeId,
+        recipeSnapshot: recipeSnapshot as any,
         consumed: data.consumed ?? false,
         mealTime: data.mealTime || null,
         ...(data.selections &&
@@ -279,6 +375,13 @@ export class ShoppingService {
     // If adding as meal, check if we have enough of this recipe and sub-recipes
     if (planType === "meal" && !data.consumed) {
       const selections = data.selections || [];
+      let prepCount = 0;
+      const reservePreps = (count: number) => {
+        prepCount += count;
+        if (!Number.isSafeInteger(prepCount) || prepCount > 100) {
+          throw { httpCode: 400, message: "La entrada requiere demasiadas preparaciones automáticas" };
+        }
+      };
 
       // Get all recipes the user has at home
       const homeRecipes = await prisma.homeItem.findMany({
@@ -398,6 +501,7 @@ export class ShoppingService {
       if (mainRecipeAvailable < requestedServings) {
         const shortage = requestedServings - Math.max(0, mainRecipeAvailable);
         const batchesNeeded = Math.ceil(shortage / recipe.servings);
+        reservePreps(batchesNeeded);
 
         for (let i = 0; i < batchesNeeded; i++) {
           await prisma.weekPlan.create({
@@ -407,6 +511,7 @@ export class ShoppingService {
               type: "prep",
               userId,
               recipeId: data.recipeId!,
+              recipeSnapshot: recipeSnapshot as any,
             },
           });
         }
@@ -470,6 +575,7 @@ export class ShoppingService {
 
             // Calculate how many batches we need (each batch produces subRecipeServings)
             const batchesNeeded = Math.ceil(shortage / subRecipeServings);
+            reservePreps(batchesNeeded);
 
             // Create multiple preps if needed
             for (let i = 0; i < batchesNeeded; i++) {
@@ -480,6 +586,7 @@ export class ShoppingService {
                   type: "prep",
                   userId,
                   recipeId: subRecipe.id,
+                  recipeSnapshot: (await this.getRecipeSnapshot(subRecipe.id, prisma)) as any,
                 },
               });
             }
@@ -503,7 +610,7 @@ export class ShoppingService {
     }
 
     // Add ingredients to shopping list
-    await this.addIngredientsToShoppingList(plan.id, userId);
+    await this.addIngredientsToShoppingList(plan.id, userId, prisma);
 
     if (autoPrepsCreated.length > 0) {
       // Also add ingredients for auto-created preps
@@ -516,7 +623,7 @@ export class ShoppingService {
         },
       });
       for (const prep of newPreps) {
-        await this.addIngredientsToShoppingList(prep.id, userId);
+        await this.addIngredientsToShoppingList(prep.id, userId, prisma);
       }
 
       // Check alerts for planned recipe
@@ -534,7 +641,7 @@ export class ShoppingService {
           triggerType: "PLANNING",
           beforeQty: totalStock,
           afterQty: Math.max(0, totalStock - requestedServings),
-        });
+        }, prisma);
       }
 
       return { ...result, autoPrepsCreated };
@@ -555,46 +662,90 @@ export class ShoppingService {
         triggerType: "PLANNING",
         beforeQty: totalStock,
         afterQty: Math.max(0, totalStock - requestedServings),
-      });
+      }, prisma);
     }
 
     return result;
   }
 
-  async importWeekPlan(entries: unknown[], userId: number) {
-    if (entries.length > 200) {
-      throw { httpCode: 400, message: "La importación admite un máximo de 200 entradas" };
+  private async validatePlanSelections(
+    recipeId: number,
+    selections: number[],
+    options: { id: number; recipeId: number | null }[],
+    prisma: Prisma.TransactionClient,
+  ) {
+    const remaining = new Set(selections);
+    const visited = new Set([recipeId]);
+    while (options.length && remaining.size) {
+      const nested = new Set<number>();
+      for (const option of options) {
+        remaining.delete(option.id);
+        if (option.recipeId !== null && !visited.has(option.recipeId)) nested.add(option.recipeId);
+      }
+      if (!remaining.size || !nested.size) break;
+      for (const id of nested) visited.add(id);
+      options = await prisma.recipeComponentOption.findMany({
+        where: { component: { recipeId: { in: [...nested] } } },
+        select: { id: true, recipeId: true },
+      });
     }
+    if (remaining.size) {
+      throw { httpCode: 400, message: "Las opciones deben pertenecer a la receta o a sus subrecetas" };
+    }
+  }
+
+  async importWeekPlan(entries: unknown[], userId: number, key?: string) {
+    if (entries.length < 1 || entries.length > 200) {
+      throw { httpCode: 400, message: "La importación admite entre 1 y 200 entradas" };
+    }
+    return this.writeWeekPlan(
+      userId, "import", key, entries,
+      (tx) => this.importWeekPlanEntries(entries, userId, tx),
+      (result) => result.entries.map((entry) => entry.id),
+      (saved) => ({ importedCount: saved.length, entries: saved }),
+    );
+  }
+
+  private async importWeekPlanEntries(entries: unknown[], userId: number, prisma: Prisma.TransactionClient) {
 
     const normalized: CreateWeekPlanDto[] = [];
     const errors: { index: number; message: string }[] = [];
 
     for (let index = 0; index < entries.length; index += 1) {
       const raw = entries[index] as any;
-      if (!raw || typeof raw !== "object") {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         errors.push({ index, message: "La entrada debe ser un objeto" });
         continue;
       }
       const kind = String(raw.kind || raw.type || "manual").toLowerCase();
       const plannedDate = String(raw.date || raw.plannedDate || "");
-      const parsedDate = new Date(`${plannedDate}T12:00:00`);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(plannedDate) || Number.isNaN(parsedDate.getTime())) {
+      if (!isCalendarDay(plannedDate)) {
         errors.push({ index, message: "date debe tener formato YYYY-MM-DD" });
         continue;
       }
-      const suppliedTime = String(raw.time || raw.mealTime || "");
+      const suppliedTime = String(("time" in raw ? raw.time : raw.mealTime) ?? "");
       if (suppliedTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(suppliedTime)) {
         errors.push({ index, message: "time debe tener formato HH:mm" });
         continue;
       }
       const common = {
         plannedDate,
-        mealTime: suppliedTime || undefined,
+        mealTime: suppliedTime || null,
         consumed: raw.consumed !== false,
       };
+      if (raw.consumed != null && typeof raw.consumed !== "boolean") {
+        errors.push({ index, message: "consumed debe ser booleano" });
+        continue;
+      }
 
       if (kind === "manual") {
-        const title = String(raw.title || raw.manualTitle || "").trim();
+        const titleValue = raw.title ?? raw.manualTitle;
+        const title = typeof titleValue === "string" ? titleValue.trim() : "";
+        const notes = raw.notes ?? raw.manualNotes;
+        if (notes != null && typeof notes !== "string") {
+          errors.push({ index, message: "notes debe ser texto o null" });
+          continue;
+        }
         if (!title) errors.push({ index, message: "Las comidas manuales necesitan title" });
         else normalized.push({
           ...common,
@@ -604,33 +755,53 @@ export class ShoppingService {
           manualCarbs: this.optionalNonNegative(raw.carbs ?? raw.manualCarbs, index, "carbs", errors),
           manualFat: this.optionalNonNegative(raw.fat ?? raw.manualFat, index, "fat", errors),
           manualFiber: this.optionalNonNegative(raw.fiber ?? raw.manualFiber, index, "fiber", errors),
-          manualNotes: raw.notes ? String(raw.notes) : undefined,
+          manualNotes: notes ?? undefined,
         });
         continue;
       }
 
       if (kind === "recipe") {
+        if (raw.recipeId != null && !this.validImportedId(raw.recipeId)) {
+          errors.push({ index, message: "recipeId no válido" });
+          continue;
+        }
+        const servings = raw.servings == null || raw.servings === "" ? undefined : Number(raw.servings);
+        if (servings !== undefined && (!Number.isFinite(servings) || servings <= 0 ||
+            (typeof raw.servings !== "number" && typeof raw.servings !== "string"))) {
+          errors.push({ index, message: "servings debe ser mayor que 0" });
+          continue;
+        }
         const recipe = raw.recipeId
           ? await prisma.recipe.findFirst({ where: { id: Number(raw.recipeId), OR: [{ userId }, { isPublic: true }] } })
           : await prisma.recipe.findFirst({
               where: { title: { equals: String(raw.recipeTitle || raw.title || ""), mode: "insensitive" }, OR: [{ userId }, { isPublic: true }] },
             });
         if (!recipe) errors.push({ index, message: `Receta no encontrada: ${raw.recipeTitle || raw.title || raw.recipeId}` });
-        else normalized.push({ ...common, recipeId: recipe.id, servings: Number(raw.servings) || recipe.servings, type: "meal" });
+        else normalized.push({ ...common, recipeId: recipe.id, servings: servings ?? recipe.servings, type: "meal" });
         continue;
       }
 
       if (kind === "ingredient") {
+        if (raw.ingredientId != null && !this.validImportedId(raw.ingredientId)) {
+          errors.push({ index, message: "ingredientId no válido" });
+          continue;
+        }
         const ingredient = raw.ingredientId
-          ? await prisma.ingredient.findFirst({ where: { id: Number(raw.ingredientId), OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] } })
+          ? await prisma.ingredient.findFirst({ where: { id: Number(raw.ingredientId), ...visibleIngredientWhere(userId) } })
           : await prisma.ingredient.findFirst({
-              where: { name: { equals: String(raw.ingredientName || raw.name || ""), mode: "insensitive" }, OR: [{ status: "GLOBAL" }, { createdByUserId: userId }] },
+              where: { name: { equals: String(raw.ingredientName || raw.name || ""), mode: "insensitive" }, ...visibleIngredientWhere(userId) },
             });
         if (!ingredient) errors.push({ index, message: `Ingrediente no encontrado: ${raw.ingredientName || raw.name || raw.ingredientId}` });
         else {
-          const quantity = Number(raw.quantity ?? raw.ingredientQty);
-          if (!Number.isFinite(quantity) || quantity <= 0) errors.push({ index, message: "quantity debe ser mayor que 0" });
-          else normalized.push({ ...common, ingredientId: ingredient.id, ingredientQty: quantity, ingredientUnit: String(raw.unit || ingredient.unit) });
+          const amount = raw.quantity ?? raw.ingredientQty;
+          const quantity = Number(amount);
+          if ((typeof amount !== "number" && typeof amount !== "string") || !Number.isFinite(quantity) || quantity <= 0) {
+            errors.push({ index, message: "quantity debe ser mayor que 0" });
+          } else if (raw.unit != null && typeof raw.unit !== "string") {
+            errors.push({ index, message: "unit debe ser texto" });
+          } else {
+            normalized.push({ ...common, ingredientId: ingredient.id, ingredientQty: quantity, ingredientUnit: raw.unit?.trim() || ingredient.unit });
+          }
         }
         continue;
       }
@@ -646,23 +817,30 @@ export class ShoppingService {
     }
 
     const created = [];
-    for (const entry of normalized) created.push(await this.addToWeekPlan(entry, userId));
+    for (const entry of normalized) created.push(await this.createWeekPlanEntry(entry, userId, prisma));
     return { importedCount: created.length, entries: created };
   }
 
   private optionalNonNegative(value: unknown, index: number, field: string, errors: { index: number; message: string }[]) {
     if (value === undefined || value === null || value === "") return undefined;
     const number = Number(value);
-    if (!Number.isFinite(number) || number < 0) {
+    if ((typeof value !== "number" && typeof value !== "string") || !Number.isFinite(number) || number < 0) {
       errors.push({ index, message: `${field} debe ser un número mayor o igual que 0` });
       return undefined;
     }
     return number;
   }
 
+  private validImportedId(value: unknown): boolean {
+    if (typeof value !== "number" && typeof value !== "string") return false;
+    const id = Number(value);
+    return Number.isInteger(id) && id > 0 && id <= 2_147_483_647;
+  }
+
   private async addIngredientsToShoppingList(
     weekPlanId: number,
     userId: number,
+    prisma: Prisma.TransactionClient,
   ) {
     const plan = await prisma.weekPlan.findUnique({
       where: { id: weekPlanId },
@@ -670,6 +848,7 @@ export class ShoppingService {
     });
 
     if (!plan || !plan.recipe) return;
+
 
     const ratio = plan.servings / plan.recipe.servings;
     const ingredientMap = new Map<number, { quantity: number; unit: string }>();
@@ -788,17 +967,32 @@ export class ShoppingService {
   }
 
   async removeFromWeekPlan(id: number, userId: number): Promise<boolean> {
-    const plan = await prisma.weekPlan.findFirst({
-      where: { id, userId },
+    const result = await prisma.weekPlan.deleteMany({ where: { id, userId } });
+    return result.count > 0;
+  }
+
+  async getWeekPlanEntry(id: number, userId: number): Promise<WeekPlanWithDetails | null> {
+    const plan = await prisma.weekPlan.findFirst({ where: { id, userId }, include: this.weekPlanInclude });
+    return plan ? this.mapWeekPlanWithDetails(plan) : null;
+  }
+
+  async updateManualPlan(id: number, userId: number, version: number, changes: ManualWeekPlanPatch) {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.weekPlan.updateMany({
+        where: { id, userId, version, recipeId: null, ingredientId: null, manualTitle: { not: null } },
+        data: changes,
+      });
+      const current = await tx.weekPlan.findFirst({
+        where: { id, userId },
+        include: this.weekPlanInclude,
+      });
+      if (!current) throw { httpCode: 404, message: "Plan no encontrado" };
+      if (count) return this.mapWeekPlanWithDetails(current);
+      if (current.recipeId !== null || current.ingredientId !== null || current.manualTitle === null) {
+        throw { httpCode: 409, message: "La entrada no es manual" };
+      }
+      throw { httpCode: 409, message: "La entrada cambió; vuelve a consultarla antes de editar" };
     });
-
-    if (!plan) return false;
-
-    await prisma.weekPlan.delete({
-      where: { id },
-    });
-
-    return true;
   }
 
   async updatePlanDate(
@@ -806,19 +1000,17 @@ export class ShoppingService {
     newDate: Date,
     userId: number,
   ): Promise<WeekPlanWithDetails | null> {
-    const plan = await prisma.weekPlan.findFirst({
-      where: { id, userId },
-    });
-
-    if (!plan) return null;
-
-    const updatedPlan = await prisma.weekPlan.update({
-      where: { id },
-      data: { plannedDate: newDate },
-      include: this.weekPlanInclude,
-    });
-
-    return this.mapWeekPlanWithDetails(updatedPlan);
+    try {
+      const updatedPlan = await prisma.weekPlan.update({
+        where: { id, userId },
+        data: { plannedDate: newDate },
+        include: this.weekPlanInclude,
+      });
+      return this.mapWeekPlanWithDetails(updatedPlan);
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return null;
+      throw error;
+    }
   }
 
   async generateShoppingList(
@@ -827,6 +1019,14 @@ export class ShoppingService {
     endDate?: Date,
   ): Promise<ShoppingItem[]> {
     const sharing = await this.getSharingContext(userId);
+    const dislikedIngredientIds = new Set(
+      (
+        await prisma.ingredientDislike.findMany({
+          where: { userId },
+          select: { ingredientId: true },
+        })
+      ).map((entry) => entry.ingredientId),
+    );
     const planUserIds = sharing.shareShopping
       ? sharing.memberUserIds
       : [userId];
@@ -1294,29 +1494,39 @@ export class ShoppingService {
     }
 
     const resultList = result
-      .filter(
-        (item) => item.totalQuantity > 0 || (item.manualQuantity ?? 0) > 0,
-      )
+      .filter((item) => item.totalQuantity > 0 || (item.manualQuantity ?? 0) > 0)
       .sort((a, b) => a.name.localeCompare(b.name));
 
     // Los items manuales se suman a lo que se desea comprar, no a lo que piden las recetas.
     // Los items manuales con productId (sin ingredientId) no aplican aquí.
 
-    return resultList.sort((a, b) => a.name.localeCompare(b.name));
+    return resultList
+      .map((item) => ({
+        ...item,
+        isDisliked: dislikedIngredientIds.has(item.ingredientId),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async addManualItems(
     items: { ingredientId: number; quantity: number; unit: string }[],
     userId: number,
-  ): Promise<{ added: number }> {
+  ): Promise<{ added: number; dislikedIngredientIds: number[] }> {
     const sharing = await this.getSharingContext(userId);
     const shoppingOwnerFilter =
       sharing.shareShopping && sharing.householdId
         ? { householdId: sharing.householdId }
         : { userId };
     let added = 0;
+    const dislikedIngredientIds: number[] = [];
 
     for (const item of items) {
+      const disliked = await prisma.ingredientDislike.findUnique({
+        where: {
+          userId_ingredientId: { userId, ingredientId: item.ingredientId },
+        },
+      });
+      if (disliked) dislikedIngredientIds.push(item.ingredientId);
       const ingredient = await prisma.ingredient.findUnique({
         where: { id: item.ingredientId },
         include: { conversions: true },
@@ -1386,7 +1596,7 @@ export class ShoppingService {
       added++;
     }
 
-    return { added };
+    return { added, dislikedIngredientIds };
   }
 
   async addProductItem(
@@ -1394,7 +1604,12 @@ export class ShoppingService {
     quantity: number,
     unit: string,
     userId: number,
-  ): Promise<{ added: number }> {
+  ): Promise<{ added: number; isDisliked: boolean }> {
+    const disliked = await prisma.productDislike.findUnique({
+      where: { userId_productId: { userId, productId } },
+    });
+    const product = await prisma.product.findUnique({ where: { id: productId } });
+    if (!product) throw { httpCode: 404, message: "Producto no encontrado" };
     const sharing = await this.getSharingContext(userId);
     const shoppingOwnerFilter =
       sharing.shareShopping && sharing.householdId
@@ -1429,7 +1644,76 @@ export class ShoppingService {
       });
     }
 
-    return { added: 1 };
+    return { added: 1, isDisliked: Boolean(disliked) };
+  }
+
+  async getDislikes(userId: number) {
+    const [ingredients, products] = await Promise.all([
+      prisma.ingredientDislike.findMany({
+        where: { userId },
+        include: { ingredient: { select: { id: true, name: true, imageUrl: true } } },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.productDislike.findMany({
+        where: { userId },
+        include: { product: { select: { id: true, name: true, imageUrl: true } } },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+    return [
+      ...ingredients.map((entry) => ({
+        type: "ingredient" as const,
+        id: entry.ingredient.id,
+        name: entry.ingredient.name,
+        imageUrl: entry.ingredient.imageUrl,
+        note: entry.note,
+        createdAt: entry.createdAt,
+      })),
+      ...products.map((entry) => ({
+        type: "product" as const,
+        id: entry.product.id,
+        name: entry.product.name,
+        imageUrl: entry.product.imageUrl,
+        note: entry.note,
+        createdAt: entry.createdAt,
+      })),
+    ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  }
+
+  async markIngredientDisliked(ingredientId: number, userId: number, note?: string) {
+    const ingredient = await prisma.ingredient.findUnique({ where: { id: ingredientId } });
+    if (!ingredient) throw { httpCode: 404, message: "Ingrediente no encontrado" };
+    return prisma.ingredientDislike.upsert({
+      where: { userId_ingredientId: { userId, ingredientId } },
+      create: { userId, ingredientId, note: note?.trim() || null },
+      update: { note: note?.trim() || null },
+    });
+  }
+
+  async markProductDisliked(productId: number, userId: number, note?: string) {
+    const product = await prisma.product.findUnique({ where: { id: productId } });
+    if (!product) throw { httpCode: 404, message: "Producto no encontrado" };
+    return prisma.productDislike.upsert({
+      where: { userId_productId: { userId, productId } },
+      create: { userId, productId, note: note?.trim() || null },
+      update: { note: note?.trim() || null },
+    });
+  }
+
+  async removeDislike(
+    type: "ingredient" | "product",
+    id: number,
+    userId: number,
+  ) {
+    const result =
+      type === "ingredient"
+        ? await prisma.ingredientDislike.deleteMany({
+            where: { userId, ingredientId: id },
+          })
+        : await prisma.productDislike.deleteMany({
+            where: { userId, productId: id },
+          });
+    return result.count > 0;
   }
 
   async deleteManualItem(
@@ -2031,6 +2315,7 @@ export class ShoppingService {
   private mapWeekPlanWithDetails(plan: any): WeekPlanWithDetails {
     return {
       id: plan.id,
+      version: plan.version,
       plannedDate: plan.plannedDate,
       servings: plan.servings,
       type: plan.type || "meal",
@@ -2085,7 +2370,7 @@ export class ShoppingService {
               })),
             })),
           }
-        : null,
+        : (plan.recipeSnapshot as any) ?? null,
       ingredient: plan.ingredient
         ? {
             id: plan.ingredient.id,

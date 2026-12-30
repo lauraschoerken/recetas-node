@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
 import { PrismaClient } from "@prisma/client";
+import { verifyAuthToken } from "../services/authToken";
 
 const prisma = new PrismaClient();
 
@@ -31,10 +31,7 @@ export const authMiddleware = async (
   const token = parts[1];
 
   try {
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || "default-secret",
-    ) as { userId: number; role?: string };
+    const decoded = verifyAuthToken(token);
 
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },

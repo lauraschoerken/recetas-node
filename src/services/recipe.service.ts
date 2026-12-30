@@ -6,6 +6,7 @@ import {
   UpdateRecipeDto,
   RecipeWithComponents,
 } from "../domain";
+import { mediaService } from "./media.service";
 
 const prisma = new PrismaClient();
 
@@ -76,6 +77,7 @@ const recipeInclude = {
           },
           variant: true,
           cookedVariant: true,
+          pinnedRevision: { select: { id: true, version: true, snapshot: true } },
         },
       },
     },
@@ -83,10 +85,88 @@ const recipeInclude = {
   user: {
     select: { name: true },
   },
+  sourceRecipe: {
+    select: { id: true, title: true, status: true, isPublic: true },
+  },
 };
 
 export class RecipeService {
   private readonly validatedImportImageUrls = new Map<string, number>();
+
+  private async createRevision(recipeId: number) {
+    const recipe = await prisma.recipe.findUnique({
+      where: { id: recipeId },
+      include: recipeInclude,
+    });
+    if (!recipe) return null;
+
+    const latest = await prisma.recipeRevision.findFirst({
+      where: { recipeId },
+      orderBy: { version: "desc" },
+      select: { version: true },
+    });
+    const snapshot = JSON.parse(
+      JSON.stringify(this.mapRecipe(recipe, recipe.user.name)),
+    ) as Prisma.InputJsonValue;
+    return prisma.recipeRevision.create({
+      data: {
+        recipeId,
+        version: (latest?.version ?? 0) + 1,
+        snapshot,
+      },
+    });
+  }
+
+  private async ensureLatestRevision(recipeId: number) {
+    return (
+      (await prisma.recipeRevision.findFirst({
+        where: { recipeId },
+        orderBy: { version: "desc" },
+      })) ?? (await this.createRevision(recipeId))
+    );
+  }
+
+  private async wouldCreateCycle(parentRecipeId: number, childRecipeId: number) {
+    if (parentRecipeId === childRecipeId) return true;
+    const visited = new Set<number>();
+    const pending = [childRecipeId];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      if (current === parentRecipeId) return true;
+      if (visited.has(current)) continue;
+      visited.add(current);
+      const children = await prisma.recipeComponentOption.findMany({
+        where: { component: { recipeId: current }, recipeId: { not: null } },
+        select: { recipeId: true },
+      });
+      for (const child of children) {
+        if (child.recipeId != null) pending.push(child.recipeId);
+      }
+    }
+    return false;
+  }
+
+  private async validateAndPinReferencedRecipe(
+    parentRecipeId: number,
+    childRecipeId: number,
+    userId: number,
+  ) {
+    const child = await prisma.recipe.findFirst({
+      where: {
+        id: childRecipeId,
+        status: "ACTIVE",
+        OR: [{ userId }, { isPublic: true }],
+      },
+      select: { id: true },
+    });
+    if (!child) {
+      throw { httpCode: 400, message: "La subreceta no está disponible" };
+    }
+    if (await this.wouldCreateCycle(parentRecipeId, childRecipeId)) {
+      throw { httpCode: 400, message: "Una receta no puede incluirse a sí misma directa o indirectamente" };
+    }
+    return this.ensureLatestRevision(childRecipeId);
+  }
 
   private async publishRecipeIngredients(recipeId: number): Promise<void> {
     await prisma.ingredient.updateMany({
@@ -103,6 +183,55 @@ export class RecipeService {
       },
       data: { status: "GLOBAL", createdByUserId: null },
     });
+  }
+
+  /**
+   * Publishing a composed recipe also publishes every recipe owned by the same
+   * user that can be selected from one of its components. The visited set
+   * protects legacy data containing circular references.
+   */
+  private async publishOwnedRecipeTree(
+    recipeId: number,
+    ownerUserId: number,
+    visited = new Set<number>(),
+  ): Promise<void> {
+    if (visited.has(recipeId)) return;
+    visited.add(recipeId);
+
+    const recipe = await prisma.recipe.findFirst({
+      where: { id: recipeId, userId: ownerUserId },
+      select: {
+        id: true,
+        isPublic: true,
+        components: {
+          select: {
+            options: {
+              where: { recipeId: { not: null } },
+              select: { recipeId: true },
+            },
+          },
+        },
+      },
+    });
+    if (!recipe) return;
+
+    if (!recipe.isPublic) {
+      await prisma.recipe.update({
+        where: { id: recipe.id },
+        data: { isPublic: true },
+      });
+    }
+    await this.publishRecipeIngredients(recipe.id);
+
+    const childIds = new Set<number>();
+    for (const component of recipe.components) {
+      for (const option of component.options) {
+        if (option.recipeId != null) childIds.add(option.recipeId);
+      }
+    }
+    for (const childId of childIds) {
+      await this.publishOwnedRecipeTree(childId, ownerUserId, visited);
+    }
   }
 
   async getAll(
@@ -123,6 +252,7 @@ export class RecipeService {
       sortOrder?: string;
       authorId?: number;
       hidden?: string;
+      favorite?: boolean;
       userRole?: string;
     } = {},
   ): Promise<{
@@ -146,6 +276,7 @@ export class RecipeService {
       sortOrder = "desc",
       authorId,
       hidden = "exclude",
+      favorite = false,
       userRole,
     } = opts;
 
@@ -246,10 +377,34 @@ export class RecipeService {
           }
         : { NOT: { hiddenByUsers: { some: { userId } } } };
 
+    // A personal version replaces its public source in the library. The source
+    // is still reachable from the lineage link inside the personal recipe.
+    const ownedForks = isAdmin
+      ? []
+      : await prisma.recipe.findMany({
+          where: {
+            userId,
+            status: "ACTIVE",
+            sourceRecipeId: { not: null },
+          },
+          select: { sourceRecipeId: true },
+        });
+    const replacedSourceIds = Array.from(
+      new Set(
+        ownedForks
+          .map((recipe) => recipe.sourceRecipeId)
+          .filter((recipeId): recipeId is number => recipeId != null),
+      ),
+    );
+
     const buildWhere = (hiddenScope: string) => ({
       AND: [
+        { status: "ACTIVE" },
         visibilityFilter,
         buildHiddenFilter(hiddenScope),
+        ...(replacedSourceIds.length > 0
+          ? [{ id: { notIn: replacedSourceIds } }]
+          : []),
         ...(searchIds !== null ? [{ id: { in: searchIds } }] : []),
         ...ingredientFilters,
         ...(difficulty
@@ -305,6 +460,7 @@ export class RecipeService {
             ]
           : []),
         ...(authorId != null ? [{ userId: authorId }] : []),
+        ...(favorite ? [{ favorites: { some: { userId } } }] : []),
       ],
     });
     const where = buildWhere(hidden);
@@ -312,7 +468,10 @@ export class RecipeService {
     const [recipes, total, hiddenTotal] = await prisma.$transaction([
       prisma.recipe.findMany({
         where,
-        include: recipeInclude,
+        include: {
+          ...recipeInclude,
+          favorites: { where: { userId }, select: { id: true } },
+        },
         orderBy: { [safeSortBy]: safeSortOrder },
         ...(page && pageSize
           ? { skip: (page - 1) * pageSize, take: pageSize }
@@ -322,7 +481,11 @@ export class RecipeService {
       prisma.recipe.count({ where: hiddenWhere }),
     ]);
 
-    const mapped = recipes.map((r) => this.mapRecipe(r, r.user.name));
+    const mapped = recipes.map((r) => {
+      const mappedRecipe = this.mapRecipe(r, r.user.name);
+      mappedRecipe.isFavorite = r.favorites.length > 0;
+      return mappedRecipe;
+    });
 
     // Aplicar preferencias de usuario sobre tags (color override y ocultas)
     const allTagIds = Array.from(
@@ -365,12 +528,14 @@ export class RecipeService {
             { isPublic: true },
             { userId: { not: userId } },
             { hiddenByUsers: { some: { userId } } },
+            { status: "ACTIVE" },
           ]
         : [
             userRole === "ADMIN"
               ? {}
               : { OR: [{ userId }, { isPublic: true }] },
             { NOT: { hiddenByUsers: { some: { userId } } } },
+            { status: "ACTIVE" },
           ];
     const users = await prisma.user.findMany({
       where: {
@@ -388,7 +553,7 @@ export class RecipeService {
 
   async hide(id: number, userId: number): Promise<void> {
     const recipe = await prisma.recipe.findFirst({
-      where: { id, isPublic: true, userId: { not: userId } },
+      where: { id, status: "ACTIVE", isPublic: true, userId: { not: userId } },
       select: { id: true },
     });
 
@@ -419,6 +584,285 @@ export class RecipeService {
     return this.getAll(userId, { ...opts, hidden: "only" });
   }
 
+  async favorite(id: number, userId: number): Promise<void> {
+    const recipe = await prisma.recipe.findFirst({
+      where: {
+        id,
+        status: "ACTIVE",
+        OR: [{ userId }, { isPublic: true }],
+      },
+      select: { id: true },
+    });
+    if (!recipe) throw { httpCode: 404, message: "Receta no encontrada" };
+    const personalVersion = await prisma.recipe.findFirst({
+      where: { userId, sourceRecipeId: id, status: "ACTIVE" },
+      select: { id: true },
+      orderBy: { createdAt: "desc" },
+    });
+    const favoriteRecipeId = personalVersion?.id ?? id;
+    if (personalVersion) {
+      await prisma.recipeFavorite.deleteMany({ where: { userId, recipeId: id } });
+    }
+    await prisma.recipeFavorite.upsert({
+      where: { userId_recipeId: { userId, recipeId: favoriteRecipeId } },
+      create: { userId, recipeId: favoriteRecipeId },
+      update: {},
+    });
+  }
+
+  async unfavorite(id: number, userId: number): Promise<void> {
+    await prisma.recipeFavorite.deleteMany({ where: { userId, recipeId: id } });
+  }
+
+  async getFavorites(
+    userId: number,
+    opts: { page?: number; pageSize?: number; search?: string } = {},
+  ) {
+    return this.getAll(userId, { ...opts, favorite: true });
+  }
+
+  async suggestions(
+    query: string,
+    userId: number,
+    excludeRecipeId?: number,
+  ) {
+    const normalized = query.trim();
+    if (normalized.length < 2) return [];
+    return prisma.recipe.findMany({
+      where: {
+        status: "ACTIVE",
+        id: excludeRecipeId ? { not: excludeRecipeId } : undefined,
+        title: { contains: normalized, mode: "insensitive" },
+        OR: [{ userId }, { isPublic: true }],
+      },
+      select: {
+        id: true,
+        title: true,
+        imageUrl: true,
+        servings: true,
+        userId: true,
+        isPublic: true,
+        user: { select: { name: true } },
+      },
+      orderBy: [{ userId: "asc" }, { updatedAt: "desc" }],
+      take: 8,
+    });
+  }
+
+  async fork(id: number, userId: number): Promise<RecipeWithComponents> {
+    const existingPersonalVersion = await prisma.recipe.findFirst({
+      where: { userId, sourceRecipeId: id, status: "ACTIVE" },
+      select: { id: true },
+      orderBy: { createdAt: "desc" },
+    });
+    if (existingPersonalVersion) {
+      return (await this.getById(existingPersonalVersion.id, userId))!;
+    }
+
+    const source = await this.getById(id, userId);
+    if (!source) throw { httpCode: 404, message: "Receta no encontrada" };
+
+    const sourceRevision = await this.ensureLatestRevision(id);
+    const created = await this.create(
+      {
+        title: `${source.title} (mi versión)`,
+        description: source.description ?? undefined,
+        instructions: source.instructions ?? undefined,
+        imageUrl: source.imageUrl ?? undefined,
+        cookTimeMinutes: source.cookTimeMinutes ?? undefined,
+        difficulty: source.difficulty ?? undefined,
+        servings: source.servings,
+        isPublic: false,
+        defaultLocation: source.defaultLocation,
+        customCalories: source.customCalories,
+        customProtein: source.customProtein,
+        customCarbs: source.customCarbs,
+        customFat: source.customFat,
+        customFiber: source.customFiber,
+        ingredients: source.ingredients.map((ingredient: any, index: number) => ({
+          ingredientId: ingredient.id,
+          name: ingredient.name,
+          quantity: ingredient.quantity,
+          unit: ingredient.unit,
+          variantId: ingredient.variantId,
+          cookedVariantId: ingredient.cookedVariantId,
+          purpose: ingredient.purpose,
+          sortOrder: index,
+        })),
+        components: source.components.map((component) => ({
+          name: component.name,
+          sortOrder: component.sortOrder,
+          isOptional: component.isOptional,
+          defaultEnabled: component.defaultEnabled,
+          options: component.options.map((option: any) => ({
+            name: option.name,
+            isDefault: option.isDefault,
+            recipeId: undefined,
+            recipeSnapshot: option.recipe ?? undefined,
+            pinnedRevisionId: option.pinnedRevisionId ?? undefined,
+            ingredientId: option.ingredient?.id,
+            quantity: option.quantity ?? undefined,
+            unit: option.unit ?? undefined,
+            recipeServings: option.recipeServings ?? undefined,
+          })),
+        })),
+      } as CreateRecipeDto,
+      userId,
+    );
+
+    await prisma.recipe.update({
+      where: { id: created.id },
+      data: {
+        sourceRecipeId: id,
+        sourceRevisionId: sourceRevision?.id ?? null,
+        sourceTitleSnapshot: source.title,
+        sourceAuthorSnapshot: source.authorName ?? null,
+      },
+    });
+
+    // If the source was a favourite, the personal version takes its place.
+    // This prevents both entries from appearing in the favourites view.
+    const sourceWasFavorite = await prisma.recipeFavorite.findUnique({
+      where: { userId_recipeId: { userId, recipeId: id } },
+      select: { id: true },
+    });
+    if (sourceWasFavorite) {
+      await prisma.$transaction([
+        prisma.recipeFavorite.delete({
+          where: { userId_recipeId: { userId, recipeId: id } },
+        }),
+        prisma.recipeFavorite.upsert({
+          where: { userId_recipeId: { userId, recipeId: created.id } },
+          create: { userId, recipeId: created.id },
+          update: {},
+        }),
+      ]);
+    }
+    return (await this.getById(created.id, userId))!;
+  }
+
+  /**
+   * Preserve the last visible state for followers before the owner changes or
+   * archives a recipe. Existing personal versions are only notified; a new
+   * private copy is created solely for users who only had a favourite.
+   */
+  private async preserveFollowersBeforeChange(
+    recipeId: number,
+    ownerUserId: number,
+    reason: "SOURCE_UPDATED" | "SOURCE_ARCHIVED",
+  ): Promise<void> {
+    const [favorites, existingForks] = await Promise.all([
+      prisma.recipeFavorite.findMany({
+        where: { recipeId, userId: { not: ownerUserId } },
+        select: { userId: true },
+      }),
+      prisma.recipe.findMany({
+        where: {
+          sourceRecipeId: recipeId,
+          userId: { not: ownerUserId },
+          status: "ACTIVE",
+        },
+        select: { id: true, userId: true },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+
+    const forkByUser = new Map<number, number>();
+    for (const fork of existingForks) {
+      if (!forkByUser.has(fork.userId)) forkByUser.set(fork.userId, fork.id);
+    }
+
+    if (existingForks.length > 0) {
+      await prisma.recipe.updateMany({
+        where: { id: { in: existingForks.map((fork) => fork.id) } },
+        data: {
+          sourceUpdateAvailable: true,
+          sourceChangeReason: reason,
+          sourceChangedAt: new Date(),
+        },
+      });
+    }
+
+    for (const favorite of favorites) {
+      const existingForkId = forkByUser.get(favorite.userId);
+      if (existingForkId) {
+        await prisma.$transaction([
+          prisma.recipeFavorite.deleteMany({
+            where: { userId: favorite.userId, recipeId },
+          }),
+          prisma.recipeFavorite.upsert({
+            where: {
+              userId_recipeId: {
+                userId: favorite.userId,
+                recipeId: existingForkId,
+              },
+            },
+            create: { userId: favorite.userId, recipeId: existingForkId },
+            update: {},
+          }),
+        ]);
+        continue;
+      }
+
+      const preserved = await this.fork(recipeId, favorite.userId);
+      await prisma.recipe.update({
+        where: { id: preserved.id },
+        data: {
+          title: `${preserved.sourceTitleSnapshot ?? preserved.title} (versión guardada)`,
+          sourceUpdateAvailable: true,
+          sourceChangeReason: reason,
+          sourceChangedAt: new Date(),
+        },
+      });
+    }
+  }
+
+  async followSource(id: number, userId: number): Promise<{ sourceRecipeId: number }> {
+    const personal = await prisma.recipe.findFirst({
+      where: { id, userId, status: "ACTIVE", sourceRecipeId: { not: null } },
+      select: {
+        id: true,
+        sourceRecipeId: true,
+        sourceRecipe: { select: { id: true, status: true, isPublic: true } },
+      },
+    });
+    if (
+      !personal?.sourceRecipeId ||
+      personal.sourceRecipe?.status !== "ACTIVE" ||
+      !personal.sourceRecipe.isPublic
+    ) {
+      throw { httpCode: 409, message: "La receta original ya no está disponible" };
+    }
+
+    const personalVersions = await prisma.recipe.findMany({
+      where: {
+        userId,
+        sourceRecipeId: personal.sourceRecipeId,
+        status: "ACTIVE",
+      },
+      select: { id: true },
+    });
+    const personalVersionIds = personalVersions.map((recipe) => recipe.id);
+
+    await prisma.$transaction([
+      prisma.recipe.updateMany({
+        where: { id: { in: personalVersionIds } },
+        data: { status: "ARCHIVED", archivedAt: new Date(), isPublic: false },
+      }),
+      prisma.recipeFavorite.deleteMany({
+        where: { userId, recipeId: { in: personalVersionIds } },
+      }),
+      prisma.recipeFavorite.upsert({
+        where: {
+          userId_recipeId: { userId, recipeId: personal.sourceRecipeId },
+        },
+        create: { userId, recipeId: personal.sourceRecipeId },
+        update: {},
+      }),
+    ]);
+    return { sourceRecipeId: personal.sourceRecipeId };
+  }
+
   async getById(
     id: number,
     userId: number,
@@ -427,12 +871,14 @@ export class RecipeService {
     const recipe = await prisma.recipe.findFirst({
       where: {
         id,
+        status: "ACTIVE",
         ...(userRole === "ADMIN"
           ? {}
           : { OR: [{ userId }, { isPublic: true }] }),
       },
       include: {
         ...recipeInclude,
+        favorites: { where: { userId }, select: { id: true } },
         hiddenByUsers: {
           where: { userId },
           select: { id: true },
@@ -444,6 +890,7 @@ export class RecipeService {
 
     const mapped = this.mapRecipe(recipe, recipe.user.name);
     mapped.isHiddenForCurrentUser = recipe.hiddenByUsers.length > 0;
+    mapped.isFavorite = recipe.favorites.length > 0;
 
     // Aplicar preferencias de usuario sobre tags: color override y filtrar ocultas
     if (mapped.tags && mapped.tags.length > 0) {
@@ -476,6 +923,27 @@ export class RecipeService {
       throw new Error(`User with id ${userId} does not exist`);
     }
 
+    const referencedRecipeIds = Array.from(
+      new Set(
+        (data.components || [])
+          .flatMap((component) => component.options || [])
+          .map((option) => option.recipeId)
+          .filter((id): id is number => typeof id === "number"),
+      ),
+    );
+    if (referencedRecipeIds.length > 0) {
+      const visibleCount = await prisma.recipe.count({
+        where: {
+          id: { in: referencedRecipeIds },
+          status: "ACTIVE",
+          OR: [{ userId }, { isPublic: true }],
+        },
+      });
+      if (visibleCount !== referencedRecipeIds.length) {
+        throw { httpCode: 400, message: "Alguna subreceta no está disponible" };
+      }
+    }
+
     // Paso 1: Preparar ingredientes si existen
     const ingredientData: {
       quantity: number;
@@ -483,12 +951,17 @@ export class RecipeService {
       ingredientId: number;
       variantId: number | null;
       cookedVariantId: number | null;
+      sortOrder: number;
+      purpose: string | null;
     }[] = [];
     const validIngredients = (data.ingredients || []).filter(
       (ing) => ing.name && ing.name.trim() !== "",
     );
 
-    for (const ing of validIngredients) {
+    const localizedRecipeImage = await mediaService.localizeOrKeep(data.imageUrl, "recipes");
+
+    for (let ingredientIndex = 0; ingredientIndex < validIngredients.length; ingredientIndex++) {
+      const ing = validIngredients[ingredientIndex];
       const ingredient = ing.ingredientId
         ? await prisma.ingredient.findUnique({
             where: { id: ing.ingredientId },
@@ -501,11 +974,15 @@ export class RecipeService {
           );
 
       if ((ing as any).imageUrl && ingredient) {
+        const localizedIngredientImage = await mediaService.localizeOrKeep(
+          String((ing as any).imageUrl).trim(),
+          "ingredients",
+        );
         const hasImage = ingredient.imageUrl?.trim();
-        if (!hasImage || hasImage !== String((ing as any).imageUrl).trim()) {
+        if (!hasImage || hasImage !== localizedIngredientImage) {
           await prisma.ingredient.update({
             where: { id: ingredient.id },
-            data: { imageUrl: String((ing as any).imageUrl).trim() },
+            data: { imageUrl: localizedIngredientImage },
           });
         }
       }
@@ -534,6 +1011,8 @@ export class RecipeService {
         ingredientId: ingredient.id,
         variantId,
         cookedVariantId,
+        sortOrder: (ing as any).sortOrder ?? ingredientIndex,
+        purpose: (ing as any).purpose || null,
       });
     }
 
@@ -542,7 +1021,7 @@ export class RecipeService {
       title: data.title,
       description: data.description || null,
       instructions: data.instructions || null,
-      imageUrl: data.imageUrl || null,
+      imageUrl: localizedRecipeImage || null,
       cookTimeMinutes: data.cookTimeMinutes || null,
       difficulty: data.difficulty || null,
       servings: data.servings || 4,
@@ -571,6 +1050,8 @@ export class RecipeService {
           unit: ing.unit,
           variantId: ing.variantId,
           cookedVariantId: ing.cookedVariantId,
+          sortOrder: ing.sortOrder,
+          purpose: ing.purpose,
         },
       });
     }
@@ -598,6 +1079,9 @@ export class RecipeService {
             let variantId: number | null = null;
             let cookedVariantId: number | null =
               (opt as any).cookedVariantId || null;
+            const pinnedRevision = opt.recipeId
+              ? await this.validateAndPinReferencedRecipe(recipe.id, opt.recipeId, userId)
+              : null;
 
             if (opt.ingredientId) {
               const ingredient = await prisma.ingredient.findUnique({
@@ -647,6 +1131,10 @@ export class RecipeService {
                 quantity: opt.quantity || null,
                 unit: opt.unit || null,
                 recipeServings: opt.recipeServings || null,
+                pinnedRevisionId: pinnedRevision?.id ?? opt.pinnedRevisionId ?? null,
+                recipeSnapshot:
+                  pinnedRevision?.snapshot ??
+                  ((opt as any).recipeSnapshot as Prisma.InputJsonValue | undefined),
               },
             });
           }
@@ -655,7 +1143,7 @@ export class RecipeService {
     }
 
     if (recipe.isPublic) {
-      await this.publishRecipeIngredients(recipe.id);
+      await this.publishOwnedRecipeTree(recipe.id, recipe.userId);
     }
 
     // Paso 4: Recargar y devolver la receta completa
@@ -665,6 +1153,7 @@ export class RecipeService {
     });
 
     const mappedCreate = this.mapRecipe(fullRecipe!, fullRecipe!.user.name);
+    await this.createRevision(recipe.id);
     return (
       await this.applyUserConversionOverridesToRecipes([mappedCreate], userId)
     )[0];
@@ -681,6 +1170,36 @@ export class RecipeService {
     });
 
     if (!existing) return null;
+
+    const localizedRecipeImage = data.imageUrl === undefined
+      ? undefined
+      : await mediaService.localizeOrKeep(data.imageUrl, "recipes");
+
+    // Validar antes de borrar las relaciones actuales. Así un ID inválido o
+    // un ciclo no deja la receta a medias.
+    for (const ingredient of data.ingredients || []) {
+      if (
+        ingredient.ingredientId &&
+        !(await prisma.ingredient.findUnique({ where: { id: ingredient.ingredientId }, select: { id: true } }))
+      ) {
+        throw { httpCode: 400, message: "Algún ingrediente no está disponible" };
+      }
+    }
+    for (const component of data.components || []) {
+      for (const option of component.options || []) {
+        if (option.recipeId) {
+          await this.validateAndPinReferencedRecipe(id, option.recipeId, userId);
+        }
+        if (
+          option.ingredientId &&
+          !(await prisma.ingredient.findUnique({ where: { id: option.ingredientId }, select: { id: true } }))
+        ) {
+          throw { httpCode: 400, message: "Algún ingrediente no está disponible" };
+        }
+      }
+    }
+
+    await this.preserveFollowersBeforeChange(id, existing.userId, "SOURCE_UPDATED");
 
     // Eliminar ingredientes existentes si se envían nuevos
     if (data.ingredients) {
@@ -703,9 +1222,12 @@ export class RecipeService {
       ingredientId: number;
       variantId: number | null;
       cookedVariantId: number | null;
+      sortOrder: number;
+      purpose: string | null;
     }[] = [];
     if (data.ingredients && data.ingredients.length > 0) {
-      for (const ing of data.ingredients) {
+      for (let ingredientIndex = 0; ingredientIndex < data.ingredients.length; ingredientIndex++) {
+        const ing = data.ingredients[ingredientIndex];
         const ingredient = ing.ingredientId
           ? await prisma.ingredient.findUnique({
               where: { id: ing.ingredientId },
@@ -738,6 +1260,8 @@ export class RecipeService {
           ingredientId: ingredient.id,
           variantId,
           cookedVariantId,
+          sortOrder: (ing as any).sortOrder ?? ingredientIndex,
+          purpose: (ing as any).purpose || null,
         });
       }
     }
@@ -749,7 +1273,7 @@ export class RecipeService {
         title: data.title,
         description: data.description,
         instructions: data.instructions,
-        imageUrl: data.imageUrl,
+        imageUrl: localizedRecipeImage,
         cookTimeMinutes: data.cookTimeMinutes,
         difficulty: data.difficulty,
         servings: data.servings,
@@ -790,6 +1314,9 @@ export class RecipeService {
             let variantId: number | null = null;
             let cookedVariantId: number | null =
               (opt as any).cookedVariantId || null;
+            const pinnedRevision = opt.recipeId
+              ? await this.validateAndPinReferencedRecipe(id, opt.recipeId, userId)
+              : null;
 
             if (opt.ingredientId) {
               const ingredient = await prisma.ingredient.findUnique({
@@ -837,6 +1364,10 @@ export class RecipeService {
                 quantity: opt.quantity || null,
                 unit: opt.unit || null,
                 recipeServings: opt.recipeServings || null,
+                pinnedRevisionId: pinnedRevision?.id ?? opt.pinnedRevisionId ?? null,
+                recipeSnapshot:
+                  pinnedRevision?.snapshot ??
+                  ((opt as any).recipeSnapshot as Prisma.InputJsonValue | undefined),
               },
             });
           }
@@ -846,7 +1377,7 @@ export class RecipeService {
 
     const isPublicAfterUpdate = data.isPublic ?? existing.isPublic;
     if (isPublicAfterUpdate) {
-      await this.publishRecipeIngredients(id);
+      await this.publishOwnedRecipeTree(id, existing.userId);
     }
 
     // Recargar y devolver
@@ -856,6 +1387,7 @@ export class RecipeService {
     });
 
     const mappedUpdate = this.mapRecipe(fullRecipe!, fullRecipe!.user.name);
+    await this.createRevision(id);
     return (
       await this.applyUserConversionOverridesToRecipes([mappedUpdate], userId)
     )[0];
@@ -872,9 +1404,16 @@ export class RecipeService {
 
     if (!existing) return false;
 
-    await prisma.recipe.delete({
-      where: { id },
-    });
+    await this.ensureLatestRevision(id);
+    await this.preserveFollowersBeforeChange(id, existing.userId, "SOURCE_ARCHIVED");
+    await prisma.$transaction([
+      prisma.recipe.update({
+        where: { id },
+        data: { status: "ARCHIVED", archivedAt: new Date(), isPublic: false },
+      }),
+      prisma.recipeFavorite.deleteMany({ where: { recipeId: id } }),
+      prisma.recipeUserHide.deleteMany({ where: { recipeId: id } }),
+    ]);
 
     return true;
   }
@@ -1086,7 +1625,18 @@ export class RecipeService {
         comp.options.find((o: any) => o.isDefault) || comp.options[0];
 
       if (defaultOption) {
-        if (defaultOption.recipe) {
+        const pinnedSnapshot = defaultOption.pinnedRevision?.snapshot ?? defaultOption.recipeSnapshot;
+        const pinnedNutrition = pinnedSnapshot?.nutrition;
+        if (pinnedSnapshot && pinnedNutrition) {
+          const recipeServings = Number(pinnedSnapshot.servings) || 1;
+          const usedServings = defaultOption.recipeServings || 1;
+          const recipeRatio = ratio * (usedServings / recipeServings);
+          calories += (Number(pinnedNutrition.calories) || 0) * recipeRatio;
+          protein += (Number(pinnedNutrition.protein) || 0) * recipeRatio;
+          carbs += (Number(pinnedNutrition.carbs) || 0) * recipeRatio;
+          fat += (Number(pinnedNutrition.fat) || 0) * recipeRatio;
+          fiber += (Number(pinnedNutrition.fiber) || 0) * recipeRatio;
+        } else if (defaultOption.recipe) {
           const recipeServings = defaultOption.recipe.servings || 1;
           // Default to 1 serving of sub-recipe per serving of main recipe
           const usedServings = defaultOption.recipeServings || 1;
@@ -1204,10 +1754,23 @@ export class RecipeService {
       difficulty: recipe.difficulty,
       servings: recipe.servings,
       isPublic: recipe.isPublic,
+      status: recipe.status,
       userId: recipe.userId,
       createdAt: recipe.createdAt,
       updatedAt: recipe.updatedAt,
       authorName,
+      isFavorite: Array.isArray(recipe.favorites) ? recipe.favorites.length > 0 : false,
+      sourceRecipeId: recipe.sourceRecipeId ?? null,
+      sourceRevisionId: recipe.sourceRevisionId ?? null,
+      sourceTitleSnapshot: recipe.sourceTitleSnapshot ?? null,
+      sourceAuthorSnapshot: recipe.sourceAuthorSnapshot ?? null,
+      sourceAvailable:
+        recipe.sourceRecipe != null &&
+        recipe.sourceRecipe.status === "ACTIVE" &&
+        recipe.sourceRecipe.isPublic === true,
+      sourceUpdateAvailable: recipe.sourceUpdateAvailable ?? false,
+      sourceChangeReason: recipe.sourceChangeReason ?? null,
+      sourceChangedAt: recipe.sourceChangedAt ?? null,
       // Macros manuales
       customCalories: recipe.customCalories,
       customProtein: recipe.customProtein,
@@ -1257,10 +1820,13 @@ export class RecipeService {
       })(),
       ingredients: (recipe.ingredients || []).map((ri: any) => ({
         id: ri.ingredient.id,
+        recipeIngredientId: ri.id,
         name: ri.ingredient.name,
         imageUrl: ri.ingredient.imageUrl || null,
         quantity: ri.quantity,
         unit: ri.unit || ri.ingredient.unit,
+        sortOrder: ri.sortOrder ?? 0,
+        purpose: ri.purpose ?? null,
         ingredientBaseUnit: ri.ingredient.unit,
         variantId: ri.variantId,
         variantName: ri.variant?.name,
@@ -1301,7 +1867,13 @@ export class RecipeService {
           quantity: opt.quantity,
           unit: opt.unit,
           recipeServings: opt.recipeServings,
-          recipe: opt.recipe ? this.mapRecipe(opt.recipe) : null,
+          pinnedRevisionId: opt.pinnedRevisionId ?? null,
+          recipeSnapshot:
+            (opt.pinnedRevision?.snapshot as any) ?? (opt.recipeSnapshot as any) ?? null,
+          recipe:
+            (opt.pinnedRevision?.snapshot as any) ??
+            (opt.recipeSnapshot as any) ??
+            (opt.recipe ? this.mapRecipe(opt.recipe) : null),
           ingredient: opt.ingredient
             ? {
                 id: opt.ingredient.id,
@@ -1372,6 +1944,8 @@ export class RecipeService {
         name: i.name,
         quantity: i.quantity,
         unit: i.unit,
+        purpose: i.purpose ?? null,
+        sortOrder: i.sortOrder ?? 0,
       }));
 
       const comps = (recipe.components || []).map((c: any) => ({
@@ -2025,6 +2599,7 @@ export class RecipeService {
     ingredientName: string,
     imageUrl: string | null | undefined,
   ): Promise<string> {
+    if (imageUrl && mediaService.isLocalUrl(imageUrl.trim())) return imageUrl.trim();
     let publicCandidate: URL | null = null;
     if (imageUrl) {
       try {

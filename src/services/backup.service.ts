@@ -24,6 +24,8 @@ export const backupService = {
       ingredientVariantOverrides,
       userStores,
       productOverrides,
+      favoriteRecipes,
+      dislikedItems,
     ] = await Promise.all([
       prisma.user.findUnique({
         where: { id: userId },
@@ -119,11 +121,25 @@ export const backupService = {
         where: { userId },
         include: { product: { select: { name: true } } },
       }),
+      prisma.recipeFavorite.findMany({
+        where: { userId },
+        include: { recipe: { select: { title: true } } },
+      }),
+      Promise.all([
+        prisma.ingredientDislike.findMany({
+          where: { userId },
+          include: { ingredient: { select: { name: true } } },
+        }),
+        prisma.productDislike.findMany({
+          where: { userId },
+          include: { product: { select: { name: true } } },
+        }),
+      ]),
     ]);
 
     return {
       exportDate: new Date().toISOString(),
-      version: "1.0",
+      version: "1.2",
       data: {
         userProfile: userProfile
           ? [
@@ -151,6 +167,10 @@ export const backupService = {
           preferredUnit: i.preferredUnit,
           defaultLocation: i.defaultLocation,
           imageUrl: i.imageUrl,
+          externalSource: i.externalSource,
+          externalId: i.externalId,
+          externalImportedAt: i.externalImportedAt?.toISOString() ?? null,
+          externalPayloadHash: i.externalPayloadHash,
           variants: i.variants.map((v) => ({
             name: v.name,
             isDefault: v.isDefault,
@@ -175,6 +195,16 @@ export const backupService = {
           difficulty: r.difficulty,
           servings: r.servings,
           isPublic: r.isPublic,
+          status: r.status,
+          archivedAt: r.archivedAt?.toISOString() ?? null,
+          sourceRecipeTitle: r.sourceRecipeId
+            ? recipes.find((candidate) => candidate.id === r.sourceRecipeId)?.title ?? null
+            : null,
+          sourceTitleSnapshot: r.sourceTitleSnapshot,
+          sourceAuthorSnapshot: r.sourceAuthorSnapshot,
+          sourceUpdateAvailable: r.sourceUpdateAvailable,
+          sourceChangeReason: r.sourceChangeReason,
+          sourceChangedAt: r.sourceChangedAt?.toISOString() ?? null,
           customCalories: r.customCalories,
           customProtein: r.customProtein,
           customCarbs: r.customCarbs,
@@ -184,6 +214,8 @@ export const backupService = {
             ingredientName: ri.ingredient.name,
             quantity: ri.quantity,
             unit: ri.unit,
+            sortOrder: ri.sortOrder,
+            purpose: ri.purpose,
           })),
           components: r.components.map((c) => ({
             name: c.name,
@@ -196,6 +228,7 @@ export const backupService = {
               quantity: o.quantity,
               unit: o.unit,
               recipeServings: o.recipeServings,
+              recipeSnapshot: o.recipeSnapshot,
               linkedRecipeTitle: (o as any).recipe?.title ?? null,
             })),
           })),
@@ -218,8 +251,24 @@ export const backupService = {
           manualFiber: wp.manualFiber,
           manualNotes: wp.manualNotes,
           mealTime: wp.mealTime,
+          recipeSnapshot: wp.recipeSnapshot,
           selections: wp.selections.map((s) => s.optionId),
         })),
+        favoriteRecipes: favoriteRecipes.map((favorite) => ({
+          recipeTitle: favorite.recipe.title,
+        })),
+        dislikedItems: [
+          ...dislikedItems[0].map((entry) => ({
+            type: "ingredient",
+            name: entry.ingredient.name,
+            note: entry.note,
+          })),
+          ...dislikedItems[1].map((entry) => ({
+            type: "product",
+            name: entry.product.name,
+            note: entry.note,
+          })),
+        ],
         homeItems: homeItems.map((hi) => ({
           location: hi.location,
           quantity: hi.quantity,
@@ -582,6 +631,8 @@ export const backupService = {
             quantity: ri.quantity,
             unit: ri.unit,
             ingredientId: ing.id,
+            sortOrder: ri.sortOrder ?? 0,
+            purpose: ri.purpose ?? null,
           });
         }
 
@@ -604,6 +655,13 @@ export const backupService = {
                 difficulty: rec.difficulty,
                 servings: rec.servings ?? 4,
                 isPublic: rec.isPublic ?? false,
+                status: rec.status ?? "ACTIVE",
+                archivedAt: rec.archivedAt ? new Date(rec.archivedAt) : null,
+                sourceTitleSnapshot: rec.sourceTitleSnapshot ?? null,
+                sourceAuthorSnapshot: rec.sourceAuthorSnapshot ?? null,
+                sourceUpdateAvailable: Boolean(rec.sourceUpdateAvailable),
+                sourceChangeReason: rec.sourceChangeReason ?? null,
+                sourceChangedAt: rec.sourceChangedAt ? new Date(rec.sourceChangedAt) : null,
                 customCalories: rec.customCalories,
                 customProtein: rec.customProtein,
                 customCarbs: rec.customCarbs,
@@ -630,6 +688,7 @@ export const backupService = {
                             quantity: o.quantity,
                             unit: o.unit,
                             recipeServings: o.recipeServings,
+                            recipeSnapshot: o.recipeSnapshot ?? undefined,
                           })),
                         }
                       : undefined,
@@ -654,6 +713,13 @@ export const backupService = {
             difficulty: rec.difficulty,
             servings: rec.servings ?? 4,
             isPublic: rec.isPublic ?? false,
+            status: rec.status ?? "ACTIVE",
+            archivedAt: rec.archivedAt ? new Date(rec.archivedAt) : null,
+            sourceTitleSnapshot: rec.sourceTitleSnapshot ?? null,
+            sourceAuthorSnapshot: rec.sourceAuthorSnapshot ?? null,
+            sourceUpdateAvailable: Boolean(rec.sourceUpdateAvailable),
+            sourceChangeReason: rec.sourceChangeReason ?? null,
+            sourceChangedAt: rec.sourceChangedAt ? new Date(rec.sourceChangedAt) : null,
             userId,
             customCalories: rec.customCalories,
             customProtein: rec.customProtein,
@@ -681,6 +747,7 @@ export const backupService = {
                         quantity: o.quantity,
                         unit: o.unit,
                         recipeServings: o.recipeServings,
+                        recipeSnapshot: o.recipeSnapshot ?? undefined,
                       })),
                     }
                   : undefined,
@@ -697,6 +764,18 @@ export const backupService = {
           where: { title: rec.title, userId },
         });
         if (!createdRec) continue;
+
+        if (rec.sourceRecipeTitle) {
+          const sourceRecipe = await prisma.recipe.findFirst({
+            where: { title: rec.sourceRecipeTitle, userId },
+          });
+          if (sourceRecipe && sourceRecipe.id !== createdRec.id) {
+            await prisma.recipe.update({
+              where: { id: createdRec.id },
+              data: { sourceRecipeId: sourceRecipe.id },
+            });
+          }
+        }
 
         for (const comp of rec.components || []) {
           const dbComp = await prisma.recipeComponent.findFirst({
@@ -719,6 +798,30 @@ export const backupService = {
       }
 
       results.recipes = { created, skipped, updated };
+    }
+
+    if (data.favoriteRecipes) {
+      if (mode === "overwrite") {
+        await prisma.recipeFavorite.deleteMany({ where: { userId } });
+      }
+      let created = 0;
+      let skipped = 0;
+      for (const favorite of data.favoriteRecipes) {
+        const recipe = await prisma.recipe.findFirst({
+          where: { title: favorite.recipeTitle, userId },
+        });
+        if (!recipe) {
+          skipped++;
+          continue;
+        }
+        await prisma.recipeFavorite.upsert({
+          where: { userId_recipeId: { userId, recipeId: recipe.id } },
+          create: { userId, recipeId: recipe.id },
+          update: {},
+        });
+        created++;
+      }
+      results.favoriteRecipes = { created, skipped, updated: 0 };
     }
 
     // Import home items
@@ -1220,6 +1323,51 @@ export const backupService = {
       results.productOverrides = { created, skipped, updated };
     }
 
+    if (data.dislikedItems) {
+      if (mode === "overwrite") {
+        await Promise.all([
+          prisma.ingredientDislike.deleteMany({ where: { userId } }),
+          prisma.productDislike.deleteMany({ where: { userId } }),
+        ]);
+      }
+      let created = 0;
+      let skipped = 0;
+      for (const entry of data.dislikedItems) {
+        if (entry.type === "ingredient") {
+          const ingredient = await prisma.ingredient.findFirst({
+            where: { name: { equals: entry.name, mode: "insensitive" } },
+          });
+          if (!ingredient) {
+            skipped++;
+            continue;
+          }
+          await prisma.ingredientDislike.upsert({
+            where: { userId_ingredientId: { userId, ingredientId: ingredient.id } },
+            create: { userId, ingredientId: ingredient.id, note: entry.note ?? null },
+            update: mode === "overwrite" ? { note: entry.note ?? null } : {},
+          });
+        } else if (entry.type === "product") {
+          const product = await prisma.product.findFirst({
+            where: { name: { equals: entry.name, mode: "insensitive" } },
+          });
+          if (!product) {
+            skipped++;
+            continue;
+          }
+          await prisma.productDislike.upsert({
+            where: { userId_productId: { userId, productId: product.id } },
+            create: { userId, productId: product.id, note: entry.note ?? null },
+            update: mode === "overwrite" ? { note: entry.note ?? null } : {},
+          });
+        } else {
+          skipped++;
+          continue;
+        }
+        created++;
+      }
+      results.dislikedItems = { created, skipped, updated: 0 };
+    }
+
     return { mode, results };
   },
 
@@ -1248,6 +1396,9 @@ export const backupService = {
     // que SÍ están presentes en el backup, de modo que la BD quede exactamente igual.
     if (mode === "overwrite") {
       // Tablas dependientes (hijos primero)
+      await prisma.recipeFavorite.deleteMany();
+      await prisma.ingredientDislike.deleteMany();
+      await prisma.productDislike.deleteMany();
       await prisma.stockAlert.deleteMany();
       await prisma.ingredientProposal.deleteMany();
       await prisma.productProposal.deleteMany();
@@ -1452,6 +1603,12 @@ export const backupService = {
                 preferredUnit: ing.preferredUnit,
                 defaultLocation: ing.defaultLocation,
                 imageUrl: ing.imageUrl,
+                externalSource: ing.externalSource ?? null,
+                externalId: ing.externalId ?? null,
+                externalImportedAt: ing.externalImportedAt
+                  ? new Date(ing.externalImportedAt)
+                  : null,
+                externalPayloadHash: ing.externalPayloadHash ?? null,
               },
             });
             if (ing.variants) {
@@ -1497,6 +1654,12 @@ export const backupService = {
               preferredUnit: ing.preferredUnit,
               defaultLocation: ing.defaultLocation,
               imageUrl: ing.imageUrl,
+              externalSource: ing.externalSource ?? null,
+              externalId: ing.externalId ?? null,
+              externalImportedAt: ing.externalImportedAt
+                ? new Date(ing.externalImportedAt)
+                : null,
+              externalPayloadHash: ing.externalPayloadHash ?? null,
               createdByUserId: creatorId ?? null,
               variants: ing.variants
                 ? {
@@ -1847,6 +2010,8 @@ export const backupService = {
             ingredientId: ingId,
             variantId,
             cookedVariantId,
+            sortOrder: ri.sortOrder ?? 0,
+            purpose: ri.purpose ?? null,
           });
         }
 
@@ -1872,6 +2037,13 @@ export const backupService = {
                 difficulty: rec.difficulty,
                 servings: rec.servings ?? 4,
                 isPublic: rec.isPublic ?? false,
+                status: rec.status ?? "ACTIVE",
+                archivedAt: rec.archivedAt ? new Date(rec.archivedAt) : null,
+                sourceTitleSnapshot: rec.sourceTitleSnapshot ?? null,
+                sourceAuthorSnapshot: rec.sourceAuthorSnapshot ?? null,
+                sourceUpdateAvailable: Boolean(rec.sourceUpdateAvailable),
+                sourceChangeReason: rec.sourceChangeReason ?? null,
+                sourceChangedAt: rec.sourceChangedAt ? new Date(rec.sourceChangedAt) : null,
                 customCalories: rec.customCalories,
                 customProtein: rec.customProtein,
                 customCarbs: rec.customCarbs,
@@ -1897,6 +2069,7 @@ export const backupService = {
                           quantity: o.quantity,
                           unit: o.unit,
                           recipeServings: o.recipeServings,
+                          recipeSnapshot: o.recipeSnapshot ?? undefined,
                           ingredientId: o.ingredientName
                             ? (ingNameToId.get(o.ingredientName) ?? null)
                             : null,
@@ -1929,6 +2102,13 @@ export const backupService = {
             difficulty: rec.difficulty,
             servings: rec.servings ?? 4,
             isPublic: rec.isPublic ?? false,
+            status: rec.status ?? "ACTIVE",
+            archivedAt: rec.archivedAt ? new Date(rec.archivedAt) : null,
+            sourceTitleSnapshot: rec.sourceTitleSnapshot ?? null,
+            sourceAuthorSnapshot: rec.sourceAuthorSnapshot ?? null,
+            sourceUpdateAvailable: Boolean(rec.sourceUpdateAvailable),
+            sourceChangeReason: rec.sourceChangeReason ?? null,
+            sourceChangedAt: rec.sourceChangedAt ? new Date(rec.sourceChangedAt) : null,
             customCalories: rec.customCalories,
             customProtein: rec.customProtein,
             customCarbs: rec.customCarbs,
@@ -1956,6 +2136,7 @@ export const backupService = {
                       quantity: o.quantity,
                       unit: o.unit,
                       recipeServings: o.recipeServings,
+                      recipeSnapshot: o.recipeSnapshot ?? undefined,
                       ingredientId: o.ingredientName
                         ? (ingNameToId.get(o.ingredientName) ?? null)
                         : null,
@@ -1996,6 +2177,64 @@ export const backupService = {
         const email = userIdToEmail.get(r.userId) ?? "";
         recipeKeyToId.set(`${email}::${r.title}`, r.id);
       }
+    }
+
+    // Restore recipe provenance and live sub-recipe links only after all recipes exist.
+    for (const rec of data.recipes || []) {
+      const recipeId = recipeKeyToId.get(`${rec.userEmail}::${rec.title}`);
+      if (!recipeId) continue;
+      if (rec.sourceRecipeTitle) {
+        const sourceId = recipeKeyToId.get(
+          `${rec.sourceRecipeOwnerEmail ?? rec.userEmail}::${rec.sourceRecipeTitle}`,
+        );
+        if (sourceId && sourceId !== recipeId) {
+          await prisma.recipe.update({
+            where: { id: recipeId },
+            data: { sourceRecipeId: sourceId },
+          });
+        }
+      }
+      for (const component of rec.components || []) {
+        const dbComponent = await prisma.recipeComponent.findFirst({
+          where: { recipeId, name: component.name },
+        });
+        if (!dbComponent) continue;
+        for (const option of component.options || []) {
+          if (!option.linkedRecipeTitle) continue;
+          const linkedRecipeId = recipeKeyToId.get(
+            `${option.linkedRecipeOwnerEmail ?? rec.userEmail}::${option.linkedRecipeTitle}`,
+          );
+          if (!linkedRecipeId) continue;
+          await prisma.recipeComponentOption.updateMany({
+            where: { componentId: dbComponent.id, name: option.name },
+            data: { recipeId: linkedRecipeId },
+          });
+        }
+      }
+    }
+
+    if (data.favoriteRecipes) {
+      let created = 0;
+      let skipped = 0;
+      for (const favorite of data.favoriteRecipes) {
+        const favoriteUserId = emailToId.get(favorite.userEmail);
+        const recipeId = recipeKeyToId.get(
+          `${favorite.recipeOwnerEmail ?? favorite.userEmail}::${favorite.recipeTitle}`,
+        );
+        if (!favoriteUserId || !recipeId) {
+          skipped++;
+          continue;
+        }
+        await prisma.recipeFavorite.upsert({
+          where: {
+            userId_recipeId: { userId: favoriteUserId, recipeId },
+          },
+          create: { userId: favoriteUserId, recipeId },
+          update: {},
+        });
+        created++;
+      }
+      results.favoriteRecipes = { created, skipped, updated: 0 };
     }
 
     // ── 8. WEEK PLANS ─────────────────────────────────────────────────────
@@ -2041,6 +2280,7 @@ export const backupService = {
                 manualFiber: wp.manualFiber,
                 manualNotes: wp.manualNotes,
                 mealTime: wp.mealTime,
+                recipeSnapshot: wp.recipeSnapshot ?? undefined,
               },
             });
             updated++;
@@ -2069,6 +2309,7 @@ export const backupService = {
             manualFiber: wp.manualFiber,
             manualNotes: wp.manualNotes,
             mealTime: wp.mealTime,
+            recipeSnapshot: wp.recipeSnapshot ?? undefined,
           },
         });
         created++;
@@ -2606,6 +2847,60 @@ export const backupService = {
       results.productThresholds = { created, skipped, updated };
     }
 
+    if (data.dislikedItems) {
+      let created = 0;
+      let skipped = 0;
+      for (const entry of data.dislikedItems) {
+        const exclusionUserId = emailToId.get(entry.userEmail);
+        if (!exclusionUserId) {
+          skipped++;
+          continue;
+        }
+        if (entry.type === "ingredient") {
+          const ingredientId = ingNameToId.get(entry.name);
+          if (!ingredientId) {
+            skipped++;
+            continue;
+          }
+          await prisma.ingredientDislike.upsert({
+            where: {
+              userId_ingredientId: { userId: exclusionUserId, ingredientId },
+            },
+            create: {
+              userId: exclusionUserId,
+              ingredientId,
+              note: entry.note ?? null,
+            },
+            update: mode === "overwrite" ? { note: entry.note ?? null } : {},
+          });
+        } else if (entry.type === "product") {
+          const product = await prisma.product.findFirst({
+            where: { name: { equals: entry.name, mode: "insensitive" } },
+          });
+          if (!product) {
+            skipped++;
+            continue;
+          }
+          await prisma.productDislike.upsert({
+            where: {
+              userId_productId: { userId: exclusionUserId, productId: product.id },
+            },
+            create: {
+              userId: exclusionUserId,
+              productId: product.id,
+              note: entry.note ?? null,
+            },
+            update: mode === "overwrite" ? { note: entry.note ?? null } : {},
+          });
+        } else {
+          skipped++;
+          continue;
+        }
+        created++;
+      }
+      results.dislikedItems = { created, skipped, updated: 0 };
+    }
+
     return { mode, results };
   },
 
@@ -2634,6 +2929,8 @@ export const backupService = {
       productProposals,
       productThresholds,
       tagUserPreferences,
+      favoriteRecipes,
+      dislikedItems,
     ] = await Promise.all([
       prisma.user.findMany({
         select: {
@@ -2664,6 +2961,9 @@ export const backupService = {
       prisma.recipe.findMany({
         include: {
           user: { select: { email: true, name: true } },
+          sourceRecipe: {
+            select: { title: true, user: { select: { email: true } } },
+          },
           ingredients: {
             include: {
               ingredient: true,
@@ -2675,7 +2975,9 @@ export const backupService = {
             include: {
               options: {
                 include: {
-                  recipe: { select: { title: true } },
+                  recipe: {
+                    select: { title: true, user: { select: { email: true } } },
+                  },
                   ingredient: { select: { name: true } },
                   variant: {
                     select: {
@@ -2822,6 +3124,26 @@ export const backupService = {
           tag: { select: { name: true } },
         },
       }),
+      prisma.recipeFavorite.findMany({
+        include: {
+          user: { select: { email: true } },
+          recipe: { select: { title: true, user: { select: { email: true } } } },
+        },
+      }),
+      Promise.all([
+        prisma.ingredientDislike.findMany({
+          include: {
+            user: { select: { email: true } },
+            ingredient: { select: { name: true } },
+          },
+        }),
+        prisma.productDislike.findMany({
+          include: {
+            user: { select: { email: true } },
+            product: { select: { name: true } },
+          },
+        }),
+      ]),
     ]);
 
     // Mapa id→email para resolver referencias de threshold
@@ -2832,7 +3154,7 @@ export const backupService = {
 
     return {
       exportDate: new Date().toISOString(),
-      version: "2.0",
+      version: "2.2",
       type: "global-admin",
       data: {
         users: users.map((u) => ({
@@ -2874,6 +3196,10 @@ export const backupService = {
           preferredUnit: i.preferredUnit,
           defaultLocation: i.defaultLocation,
           imageUrl: i.imageUrl,
+          externalSource: i.externalSource,
+          externalId: i.externalId,
+          externalImportedAt: i.externalImportedAt?.toISOString() ?? null,
+          externalPayloadHash: i.externalPayloadHash,
           createdByEmail: userById.get(i.createdByUserId ?? -1) ?? null,
           variants: i.variants.map((v) => ({
             name: v.name,
@@ -2950,6 +3276,15 @@ export const backupService = {
           difficulty: r.difficulty,
           servings: r.servings,
           isPublic: r.isPublic,
+          status: r.status,
+          archivedAt: r.archivedAt?.toISOString() ?? null,
+          sourceRecipeTitle: r.sourceRecipe?.title ?? null,
+          sourceRecipeOwnerEmail: r.sourceRecipe?.user.email ?? null,
+          sourceTitleSnapshot: r.sourceTitleSnapshot,
+          sourceAuthorSnapshot: r.sourceAuthorSnapshot,
+          sourceUpdateAvailable: r.sourceUpdateAvailable,
+          sourceChangeReason: r.sourceChangeReason,
+          sourceChangedAt: r.sourceChangedAt?.toISOString() ?? null,
           customCalories: r.customCalories,
           customProtein: r.customProtein,
           customCarbs: r.customCarbs,
@@ -2960,6 +3295,8 @@ export const backupService = {
             ingredientName: ri.ingredient.name,
             quantity: ri.quantity,
             unit: ri.unit,
+            sortOrder: ri.sortOrder,
+            purpose: ri.purpose,
             variantName: ri.variant?.name ?? null,
             cookedVariantName: ri.cookedVariant?.name ?? null,
           })),
@@ -2974,7 +3311,9 @@ export const backupService = {
               quantity: o.quantity,
               unit: o.unit,
               recipeServings: o.recipeServings,
+              recipeSnapshot: o.recipeSnapshot,
               linkedRecipeTitle: (o as any).recipe?.title ?? null,
+              linkedRecipeOwnerEmail: (o as any).recipe?.user?.email ?? null,
               ingredientName: o.ingredient?.name ?? null,
               variantName: o.variant?.name ?? null,
               cookedVariantName: o.cookedVariant?.name ?? null,
@@ -3001,12 +3340,33 @@ export const backupService = {
           manualFiber: wp.manualFiber,
           manualNotes: wp.manualNotes,
           mealTime: wp.mealTime,
+          recipeSnapshot: wp.recipeSnapshot,
           selections: wp.selections.map((s) => ({
             componentName: (s.option as any).component?.name ?? null,
             recipeTitle: (s.option as any).component?.recipe?.title ?? null,
             optionName: s.option.name,
           })),
         })),
+
+        favoriteRecipes: favoriteRecipes.map((favorite) => ({
+          userEmail: favorite.user.email,
+          recipeTitle: favorite.recipe.title,
+          recipeOwnerEmail: favorite.recipe.user.email,
+        })),
+        dislikedItems: [
+          ...dislikedItems[0].map((entry) => ({
+            userEmail: entry.user.email,
+            type: "ingredient",
+            name: entry.ingredient.name,
+            note: entry.note,
+          })),
+          ...dislikedItems[1].map((entry) => ({
+            userEmail: entry.user.email,
+            type: "product",
+            name: entry.product.name,
+            note: entry.note,
+          })),
+        ],
 
         homeItems: homeItems.map((hi) => ({
           userEmail: hi.user.email,

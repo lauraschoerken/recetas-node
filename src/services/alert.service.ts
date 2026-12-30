@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import {
   CreateIngredientThresholdDto,
   CreateRecipeThresholdDto,
@@ -9,14 +9,18 @@ import { householdService } from "./household.service";
 const prisma = new PrismaClient();
 
 export const alertService = {
-  async getAlertScope(userId: number): Promise<{
+  async getAlertScope(userId: number, db: Prisma.TransactionClient = prisma): Promise<{
     useSharedAlerts: boolean;
     householdId: number | null;
   }> {
-    const householdId = await householdService.getHouseholdId(userId);
+    const member = await db.householdMember.findFirst({
+      where: { userId },
+      select: { householdId: true },
+    });
+    const householdId = member?.householdId;
     if (!householdId) return { useSharedAlerts: false, householdId: null };
 
-    const household = await prisma.household.findUnique({
+    const household = await db.household.findUnique({
       where: { id: householdId },
       select: { shareAlerts: true },
     });
@@ -281,10 +285,11 @@ export const alertService = {
     triggerType: string;
     beforeQty: number;
     afterQty: number;
-  }) {
+  }, db: Prisma.TransactionClient = prisma) {
     const { userId, ingredientId, recipeId, triggerType, beforeQty, afterQty } =
       params;
-    const scope = await this.getAlertScope(userId);
+    const prisma = db;
+    const scope = await this.getAlertScope(userId, db);
     const deltaQty = beforeQty - afterQty;
 
     if (ingredientId) {

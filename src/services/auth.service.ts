@@ -1,7 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
-import jwt from "jsonwebtoken";
 import { CreateUserDto, LoginDto, AuthResponse, UserResponse } from "../domain";
+import { signAuthToken } from "./authToken";
 
 const prisma = new PrismaClient();
 
@@ -125,11 +125,7 @@ export class AuthService {
   }
 
   private generateToken(userId: number, role: string): string {
-    return jwt.sign(
-      { userId, role },
-      process.env.JWT_SECRET || "default-secret",
-      { expiresIn: "7d" },
-    );
+    return signAuthToken(userId, role);
   }
 }
 

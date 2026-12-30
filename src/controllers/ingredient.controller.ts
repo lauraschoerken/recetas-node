@@ -101,6 +101,7 @@ export class IngredientController {
     @QueryParam("minFat") minFat?: number,
     @QueryParam("maxFat") maxFat?: number,
     @QueryParam("tags") tagsParam?: string,
+    @QueryParam("disliked") disliked?: boolean,
     @Req() req?: AuthRequest,
   ) {
     const tagIds = tagsParam
@@ -130,6 +131,7 @@ export class IngredientController {
       minFat,
       maxFat,
       tagIds,
+      disliked,
     });
   }
 

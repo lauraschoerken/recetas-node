@@ -34,6 +34,7 @@ Copy `.env.example` to `.env` and replace its placeholders. Do not commit `.env`
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | PostgreSQL connection used by Prisma. Development and test databases must be different. |
 | `JWT_SECRET` | Yes | Private, high-entropy secret used to sign authentication tokens. |
+| `JWT_EXPIRES_IN` | No | Authentication JWT lifetime in `jsonwebtoken`/`ms` format, such as `12h`, `7d`, or `90d`; defaults to `7d`. It only affects newly issued tokens. |
 | `PORT` | No | HTTP port; defaults to `3001`. |
 | `CORS_ALLOWED_ORIGINS` | Deployment | Comma-separated browser origins allowed by CORS. Local fallback origins are used when omitted. |
 | `JSON_BODY_LIMIT` | No | Express JSON/import size limit; defaults to `10mb`. |

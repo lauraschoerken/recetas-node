@@ -2,6 +2,7 @@ import {
   JsonController,
   Get,
   Post,
+  Patch,
   Put,
   Delete,
   Param,
@@ -16,10 +17,27 @@ import { Response } from "express";
 import PDFDocument from "pdfkit";
 import { shoppingService, homeItemService } from "../services";
 import { authMiddleware, AuthRequest } from "../middlewares";
+import { compareSupermarketPrices } from "../services/supermarketPrice.service";
+import {
+  isCalendarDay, readManualPatch, readWeekPlanIdempotencyKey, validMealTime,
+  weekPlanBoundary, weekPlanDay,
+} from "../utils/weekPlanContract";
 
 @JsonController("")
 @UseBefore(authMiddleware)
 export class ShoppingController {
+  @Post("/shopping-list/supermarket-prices")
+  async getSupermarketPrices(@Body() body?: { queries?: string[] }) {
+    const results = await compareSupermarketPrices(body?.queries);
+    return results.map(({ query, offers }) => {
+      const cheapest = offers.find((offer) => offer.match === "exact");
+      return {
+        query,
+        offer: cheapest ? { price: cheapest.price, retailer: cheapest.retailer } : null,
+      };
+    });
+  }
+
   /**
    * @swagger
    * /api/week-plan:
@@ -63,11 +81,64 @@ export class ShoppingController {
       throw { httpCode: 400, message: "startDate y endDate son requeridos" };
     }
 
-    return shoppingService.getWeekPlan(
-      req.userId!,
-      new Date(startDate),
-      new Date(endDate),
-    );
+    const start = weekPlanBoundary(startDate, false);
+    const end = weekPlanBoundary(endDate, true);
+    if (start > end) throw { httpCode: 400, message: "startDate debe ser anterior o igual a endDate" };
+    return shoppingService.getWeekPlan(req.userId!, start, end);
+  }
+
+  /**
+   * @swagger
+   * /api/week-plan/{id}:
+   *   get:
+   *     tags: [Plan Semanal]
+   *     summary: Consultar una entrada propia y su versión
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema: { type: integer }
+   *     responses:
+   *       200:
+   *         description: Entrada actual
+   *       404:
+   *         description: Entrada inexistente o ajena
+   *   patch:
+   *     tags: [Plan Semanal]
+   *     summary: Corregir una entrada manual utilizando su versión
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema: { type: integer }
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           example: { version: 1, manualCalories: 230, mealTime: null }
+   *     responses:
+   *       200:
+   *         description: Entrada corregida
+   *       400:
+   *         description: Datos inválidos
+   *       404:
+   *         description: Entrada inexistente o ajena
+   *       409:
+   *         description: Versión obsoleta o entrada no manual
+   *       428:
+   *         description: Falta la versión
+   */
+  @Get("/week-plan/:id")
+  async getWeekPlanEntry(@Param("id") id: number, @Req() req: AuthRequest) {
+    const plan = await shoppingService.getWeekPlanEntry(id, req.userId!);
+    if (!plan) throw { httpCode: 404, message: "Plan no encontrado" };
+    return plan;
+  }
+
+  @Patch("/week-plan/:id")
+  async editManualWeekPlanEntry(@Param("id") id: number, @Body() body: unknown, @Req() req: AuthRequest) {
+    const { version, changes } = readManualPatch(body);
+    return shoppingService.updateManualPlan(id, req.userId!, version, changes);
   }
 
   /**
@@ -108,7 +179,7 @@ export class ShoppingController {
       manualFat?: number;
       manualFiber?: number;
       manualNotes?: string;
-      mealTime?: string;
+      mealTime?: string | null;
       consumed?: boolean;
       plannedDate: string;
       servings?: number;
@@ -117,6 +188,9 @@ export class ShoppingController {
     },
     @Req() req: AuthRequest,
   ) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw { httpCode: 400, message: "Se requiere un objeto JSON" };
+    }
     const {
       recipeId,
       ingredientId,
@@ -128,19 +202,35 @@ export class ShoppingController {
       selections,
     } = body;
 
-    if (!recipeId && !ingredientId && !body.manualTitle?.trim()) {
+    if (body.manualTitle != null && typeof body.manualTitle !== "string") {
+      throw { httpCode: 400, message: "manualTitle debe ser texto" };
+    }
+    if ([recipeId != null, ingredientId != null, !!body.manualTitle?.trim()].filter(Boolean).length !== 1) {
       throw {
         httpCode: 400,
-        message: "recipeId, ingredientId o manualTitle son requeridos",
+        message: "Indica exactamente uno de recipeId, ingredientId o manualTitle",
       };
     }
 
-    if (!plannedDate) {
-      throw { httpCode: 400, message: "plannedDate es requerido" };
+    if (!isCalendarDay(plannedDate)) {
+      throw { httpCode: 400, message: "plannedDate debe ser una fecha válida YYYY-MM-DD" };
     }
 
-    if (body.mealTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(body.mealTime)) {
+    if (body.mealTime !== "" && !validMealTime(body.mealTime)) {
       throw { httpCode: 400, message: "mealTime debe tener formato HH:mm" };
+    }
+    const validId = (value: number) => Number.isInteger(value) && value > 0 && value <= 2_147_483_647;
+    if ((recipeId != null && !validId(recipeId)) || (ingredientId != null && !validId(ingredientId)) ||
+        (selections != null && (!Array.isArray(selections) || selections.some((id) => !validId(id)) ||
+          new Set(selections).size !== selections.length || (!recipeId && selections.length > 0)))) {
+      throw { httpCode: 400, message: "Identificadores u opciones no válidos" };
+    }
+    if ((type != null && type !== "meal" && type !== "prep") ||
+        (body.consumed !== undefined && typeof body.consumed !== "boolean") ||
+        (body.manualNotes != null && typeof body.manualNotes !== "string") ||
+        (ingredientUnit != null && (typeof ingredientUnit !== "string" || !ingredientUnit.trim())) ||
+        [ingredientQty, servings].some((value) => value != null && (!Number.isFinite(value) || value <= 0))) {
+      throw { httpCode: 400, message: "Datos de la entrada no válidos" };
     }
 
     for (const [field, value] of Object.entries({
@@ -176,6 +266,7 @@ export class ShoppingController {
         selections,
       },
       req.userId!,
+      readWeekPlanIdempotencyKey(req.headers["idempotency-key"]),
     );
   }
 
@@ -185,10 +276,12 @@ export class ShoppingController {
     @Body() body: { entries?: unknown[] },
     @Req() req: AuthRequest,
   ) {
-    if (!Array.isArray(body.entries) || body.entries.length === 0) {
+    if (!Array.isArray(body?.entries) || body.entries.length === 0) {
       throw { httpCode: 400, message: "entries debe ser un array no vacío" };
     }
-    return shoppingService.importWeekPlan(body.entries, req.userId!);
+    return shoppingService.importWeekPlan(
+      body.entries, req.userId!, readWeekPlanIdempotencyKey(req.headers["idempotency-key"]),
+    );
   }
 
   /**
@@ -227,7 +320,7 @@ export class ShoppingController {
     @Body() body: { plannedDate: string },
     @Req() req: AuthRequest,
   ) {
-    const { plannedDate } = body;
+    const plannedDate = body?.plannedDate;
 
     if (!plannedDate) {
       throw { httpCode: 400, message: "plannedDate es requerido" };
@@ -235,7 +328,7 @@ export class ShoppingController {
 
     const plan = await shoppingService.updatePlanDate(
       id,
-      new Date(plannedDate),
+      isCalendarDay(plannedDate) ? weekPlanDay(plannedDate) : weekPlanBoundary(plannedDate, false),
       req.userId!,
     );
 
@@ -422,6 +515,44 @@ export class ShoppingController {
     const end = endDate ? new Date(endDate) : undefined;
 
     return shoppingService.generateShoppingList(req.userId!, start, end);
+  }
+
+  @Get("/preferences/dislikes")
+  async getDislikes(@Req() req: AuthRequest) {
+    return shoppingService.getDislikes(req.userId!);
+  }
+
+  @Post("/preferences/dislikes/ingredient/:id")
+  async markIngredientDisliked(
+    @Param("id") id: number,
+    @Body() body: { note?: string },
+    @Req() req: AuthRequest,
+  ) {
+    return shoppingService.markIngredientDisliked(id, req.userId!, body.note);
+  }
+
+  @Post("/preferences/dislikes/product/:id")
+  async markProductDisliked(
+    @Param("id") id: number,
+    @Body() body: { note?: string },
+    @Req() req: AuthRequest,
+  ) {
+    return shoppingService.markProductDisliked(id, req.userId!, body.note);
+  }
+
+  @Delete("/preferences/dislikes/:type/:id")
+  @HttpCode(204)
+  async removeDislike(
+    @Param("type") type: string,
+    @Param("id") id: number,
+    @Req() req: AuthRequest,
+  ) {
+    if (type !== "ingredient" && type !== "product") {
+      throw { httpCode: 400, message: "Tipo de exclusión no válido" };
+    }
+    const removed = await shoppingService.removeDislike(type, id, req.userId!);
+    if (!removed) throw { httpCode: 404, message: "Preferencia no encontrada" };
+    return null;
   }
 
   /**
