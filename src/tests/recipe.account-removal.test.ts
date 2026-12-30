@@ -40,7 +40,7 @@ describe("Removing an author's account", () => {
     expect(removed.status).toBeLessThan(300);
     const kept = await prisma.recipe.findMany({ where: { userId: follower.id }, include: { ingredients: true } });
     expect(kept).toHaveLength(1);
-    expect(kept[0]).toMatchObject({ title, isPublic: false, status: "ACTIVE" });
+    expect(kept[0]).toMatchObject({ title: `${title} (versión guardada)`, isPublic: false, status: "ACTIVE" });
     expect(kept[0].ingredients).toHaveLength(1);
   });
 });
